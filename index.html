@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Terry掃描" />
+  <meta name="theme-color" content="#070B14" />
+  <title>Terry Sir 掃描神器 · 課堂試卷 &amp; 書本 Scanner</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
+  <link rel="stylesheet" href="./styles/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== VIEW 1: PRO CAMERA & STUDIO IMPORT ==================== -->
+    <section id="view-scan" class="view">
+      <header class="top-bar">
+        <div class="brand-title">
+          <span class="brand-badge" aria-hidden="true">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <path d="M4 8V6a2 2 0 0 1 2-2h2" />
+              <path d="M16 4h2a2 2 0 0 1 2 2v2" />
+              <path d="M20 16v2a2 2 0 0 1-2 2h-2" />
+              <path d="M8 20H6a2 2 0 0 1-2-2v-2" />
+              <path d="M7 12h10" />
+            </svg>
+          </span>
+          <span>Terry Sir 掃描</span>
+        </div>
+        <div class="top-actions">
+          <button id="btn-lock-frame" class="pill-btn" type="button" title="鎖定框後連影多頁唔會跳">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <rect x="4" y="11" width="16" height="9" rx="2" />
+              <path d="M8 11V7a4 4 0 0 1 7.4-2" />
+            </svg>
+            <span>鎖定框</span>
+          </button>
+          <button id="btn-book-mode" class="pill-btn" type="button" title="跨頁書本自動一開二">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <path d="M2 5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v14a1.5 1.5 0 0 0-1.5-1.5H4a2 2 0 0 1-2-2Z" />
+              <path d="M22 5a2 2 0 0 0-2-2h-6a2 2 0 0 0-2 2v14a1.5 1.5 0 0 1 1.5-1.5H20a2 2 0 0 0 2-2Z" />
+            </svg>
+            <span>雙頁</span>
+          </button>
+          <button id="btn-ev-toggle" class="pill-btn" type="button" title="曝光防過曝微調">
+            <span>±EV</span>
+          </button>
+          <button id="btn-torch" class="pill-btn icon-only hidden" type="button" aria-label="補光燈" title="閃光燈補光">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Live Camera Viewport -->
+      <div id="viewport-wrap" class="viewport-wrap">
+        <video id="camera-video" playsinline autoplay muted></video>
+        <svg id="camera-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+          <polygon id="live-quad-poly" class="quad-poly" points="80,60 920,60 920,940 80,940"></polygon>
+          <line id="live-gutter-line" class="gutter-line hidden" x1="500" y1="120" x2="500" y2="880"></line>
+        </svg>
+        <div id="live-handles" class="handles-layer">
+          <button class="corner-dot" data-corner="0" type="button" aria-label="左上角"></button>
+          <button class="corner-dot" data-corner="1" type="button" aria-label="右上角"></button>
+          <button class="corner-dot" data-corner="2" type="button" aria-label="右下角"></button>
+          <button class="corner-dot" data-corner="3" type="button" aria-label="左下角"></button>
+        </div>
+
+        <canvas id="live-loupe" class="loupe-canvas hidden" width="112" height="112"></canvas>
+        <div id="shutter-flash" class="shutter-flash"></div>
+
+        <div class="status-hud">
+          <div id="status-pill" class="status-pill">
+            <span class="status-dot tracking"></span>
+            <span>偵測紙邊中</span>
+          </div>
+          <div id="queue-pill" class="status-pill hidden">處理中 0</div>
+        </div>
+
+        <!-- Floating Contextual Preset & Book Order Bar -->
+        <div id="scan-sub-bar" class="floating-sub-bar">
+          <div class="chip-row">
+            <span class="sub-label">比例</span>
+            <button class="chip" data-preset="a4" type="button">A4</button>
+            <button class="chip" data-preset="book" type="button">雙頁</button>
+            <button class="chip" data-preset="full" type="button">滿版</button>
+          </div>
+          <div id="book-dir-row" class="chip-row hidden">
+            <span class="sub-label">頁序</span>
+            <button id="btn-dir-ltr" class="chip active" type="button">左→右</button>
+            <button id="btn-dir-rtl" class="chip" type="button">右→左</button>
+          </div>
+        </div>
+
+        <!-- Frosted Studio Standby / Batch Import Card -->
+        <div id="camera-fallback" class="camera-fallback">
+          <div class="studio-icon-badge" aria-hidden="true">
+            <svg class="svg-ico svg-ico-lg" viewBox="0 0 24 24">
+              <path d="M4 8V6a2 2 0 0 1 2-2h2" />
+              <path d="M16 4h2a2 2 0 0 1 2 2v2" />
+              <path d="M20 16v2a2 2 0 0 1-2 2h-2" />
+              <path d="M8 20H6a2 2 0 0 1-2-2v-2" />
+              <rect x="8" y="8" width="8" height="8" rx="1.5" />
+            </svg>
+          </div>
+          <h3>相機待命 · 批次匯入</h3>
+          <p id="fallback-reason">iPhone 請允許實時鏡頭權限；或用原生相機狂影完一輪，再一次過批次匯入自動裁邊調色。</p>
+          <div class="fallback-btn-col">
+            <button id="btn-fallback-import" class="btn-block primary" type="button">
+              <svg class="svg-ico" viewBox="0 0 24 24">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <circle cx="8.5" cy="9.5" r="1.5" />
+                <path d="m21 15-5-5L5 20" />
+              </svg>
+              <span>從相簿批次匯入（支援多張）</span>
+            </button>
+            <button id="btn-fallback-native" class="btn-block" type="button">
+              <svg class="svg-ico" viewBox="0 0 24 24">
+                <path d="M14.5 4h-5L7.5 6H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-3.5Z" />
+                <circle cx="12" cy="13" r="3.5" />
+              </svg>
+              <span>開啟原相機拍攝單張</span>
+            </button>
+            <button id="btn-load-demo" class="btn-ghost-link" type="button">
+              <span>載入示範試卷 &amp; 書本體驗</span>
+              <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+                <path d="M5 12h14" />
+                <path d="m12 5 7 7-7 7" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Filter Segmented Capsule & Collapsible EV Popover -->
+      <div class="controls-strip">
+        <div id="ev-popover" class="ev-popover hidden">
+          <div class="slider-inline">
+            <span>曝光防過曝</span>
+            <input id="live-exposure" type="range" min="-30" max="30" step="2" value="0" />
+            <span id="live-exposure-val" class="slider-val">0</span>
+          </div>
+        </div>
+        <div class="filter-pills" id="live-filter-pills">
+          <button class="seg-btn active" data-filter="natural-color" type="button">自然護色</button>
+          <button class="seg-btn" data-filter="bw-print" type="button">黑白印卷</button>
+          <button class="seg-btn" data-filter="grayscale" type="button">清晰灰階</button>
+          <button class="seg-btn" data-filter="original" type="button">原圖直出</button>
+        </div>
+      </div>
+
+      <!-- Pro Bottom Shutter Dock -->
+      <footer class="shutter-dock">
+        <div class="dock-left">
+          <button id="btn-batch-import" class="dock-btn" type="button">
+            <svg class="svg-ico svg-ico-lg" viewBox="0 0 24 24">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <circle cx="8.5" cy="9.5" r="1.5" />
+              <path d="m21 15-5-5L5 20" />
+            </svg>
+            <span>匯入</span>
+          </button>
+          <button id="btn-native-shot" class="dock-btn" type="button" title="用 iPhone 原相機拍攝">
+            <svg class="svg-ico svg-ico-lg" viewBox="0 0 24 24">
+              <path d="M14.5 4h-5L7.5 6H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-3.5Z" />
+              <circle cx="12" cy="13" r="3.5" />
+            </svg>
+            <span>原相機</span>
+          </button>
+        </div>
+
+        <button id="btn-shutter" class="shutter-btn" type="button" aria-label="拍攝掃描">
+          <span class="shutter-core"></span>
+        </button>
+
+        <div class="dock-right">
+          <button id="btn-go-review" class="pages-cta" type="button" disabled>
+            <span class="thumb-stack">
+              <img id="latest-thumb-img" class="hidden" alt="" />
+              <svg id="latest-thumb-placeholder" class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+                <rect x="5" y="3" width="14" height="18" rx="2" />
+                <path d="M9 8h6" />
+                <path d="M9 12h6" />
+              </svg>
+            </span>
+            <span class="review-cta-meta">
+              <strong id="scan-count">0</strong>
+              <span>頁數 →</span>
+            </span>
+          </button>
+        </div>
+      </footer>
+
+      <input id="input-batch-files" class="hidden" type="file" accept="image/*" multiple />
+      <input id="input-native-cam" class="hidden" type="file" accept="image/*" capture="environment" />
+    </section>
+
+    <!-- ==================== VIEW 2: LIGHTTABLE REVIEW & ORGANIZER ==================== -->
+    <section id="view-review" class="view hidden">
+      <header class="top-bar">
+        <button id="btn-back-scan" class="pill-btn" type="button">
+          <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+            <path d="m15 18-6-6 6-6" />
+          </svg>
+          <span>繼續掃描</span>
+        </button>
+        <div class="brand-title">
+          <span>已掃 <span id="review-count">0</span> 頁</span>
+        </div>
+        <button id="btn-go-export" class="pill-btn primary" type="button">
+          <span>匯出 PDF</span>
+          <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+            <path d="m9 18 6-6-6-6" />
+          </svg>
+        </button>
+      </header>
+
+      <div class="scroll-body">
+        <div class="batch-bar">
+          <button id="btn-batch-filter" class="pill-btn" type="button">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" opacity="0.35" />
+            </svg>
+            <span>全部套用濾鏡</span>
+          </button>
+          <button id="btn-batch-recrop" class="pill-btn" type="button">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <path d="M6 2v14a2 2 0 0 0 2 2h14" />
+              <path d="M18 22V8a2 2 0 0 0-2-2H2" />
+            </svg>
+            <span>全部用鎖定框</span>
+          </button>
+          <button id="btn-add-blank-end" class="pill-btn" type="button">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+            <span>加空白頁</span>
+          </button>
+          <button id="btn-clear-all" class="pill-btn danger" type="button">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <path d="M3 6h18" />
+              <path d="M8 6V4h8v2" />
+              <path d="M6 6v14a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V6" />
+            </svg>
+            <span>清空</span>
+          </button>
+        </div>
+
+        <div id="pages-grid" class="pages-grid"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: NAMING & ICLOUD / NAS EXPORT ==================== -->
+    <section id="view-export" class="view hidden">
+      <header class="top-bar">
+        <button id="btn-back-review" class="pill-btn" type="button">
+          <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+            <path d="m15 18-6-6 6-6" />
+          </svg>
+          <span>返回整理</span>
+        </button>
+        <div class="brand-title">
+          <span>命名與存檔</span>
+        </div>
+        <button id="btn-open-guide" class="pill-btn" type="button">
+          <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 16v-4" />
+            <path d="M12 8h.01" />
+          </svg>
+          <span>NAS 指南</span>
+        </button>
+      </header>
+
+      <div class="scroll-body">
+        <div class="card">
+          <h3 class="card-title">
+            <span class="card-title-left">
+              <svg class="svg-ico" viewBox="0 0 24 24">
+                <path d="M12 2H2v10l9.3 9.3a2 2 0 0 0 2.8 0l7.2-7.2a2 2 0 0 0 0-2.8L12 2Z" />
+                <circle cx="7" cy="7" r="1.2" fill="currentColor" />
+              </svg>
+              <span>快速命名模板</span>
+            </span>
+            <button id="btn-clear-tags" class="chip" type="button">重選標籤</button>
+          </h3>
+          <div id="tag-cloud" class="tag-cloud"></div>
+          <div class="input-row">
+            <input id="input-new-tag" class="text-input" type="text" placeholder="新增自訂標籤（例如 MissCheung、S1）" />
+            <button id="btn-add-tag" class="pill-btn" type="button">＋ 加入</button>
+          </div>
+          <input id="input-custom-title" class="text-input" type="text" placeholder="補充章節或備註（例如 Topic3_Metals）" />
+          <label class="toggle-row">
+            <span class="toggle-meta">
+              <strong>自動加上今日日期</strong>
+              <span>方便 iCloud / Synology Drive 按日期排序</span>
+            </span>
+            <span class="ios-switch">
+              <input id="chk-include-date" class="ios-switch-input" type="checkbox" checked />
+              <span class="ios-slider"></span>
+            </span>
+          </label>
+          <div id="filename-preview" class="filename-preview">DSE_Chem.pdf</div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">
+            <span class="card-title-left">
+              <svg class="svg-ico" viewBox="0 0 24 24">
+                <path d="M6 9V3h12v6" />
+                <rect x="4" y="9" width="16" height="8" rx="2" />
+                <rect x="6" y="14" width="12" height="7" rx="1" />
+              </svg>
+              <span>雙面打印與版面設定</span>
+            </span>
+          </h3>
+          <label class="toggle-row">
+            <span class="toggle-meta">
+              <strong>雙面打印輔助：自動補空白頁湊偶數</strong>
+              <span id="even-page-hint">目前 0 頁</span>
+            </span>
+            <span class="ios-switch">
+              <input id="chk-pad-even" class="ios-switch-input" type="checkbox" checked />
+              <span class="ios-slider"></span>
+            </span>
+          </label>
+          <div class="toggle-row">
+            <span class="toggle-meta">
+              <strong>PDF 頁面尺寸</strong>
+              <span>A4 貼合方便黑白印表機雙面列印</span>
+            </span>
+            <div class="chip-row">
+              <button id="btn-mode-a4" class="chip active" type="button">A4 印卷</button>
+              <button id="btn-mode-native" class="chip" type="button">原比例</button>
+            </div>
+          </div>
+          <div class="toggle-row">
+            <span class="toggle-meta">
+              <strong>輸出畫質</strong>
+              <span>高清適合細字數學／化學公式</span>
+            </span>
+            <div class="chip-row">
+              <button id="btn-qual-high" class="chip active" type="button">高清</button>
+              <button id="btn-qual-std" class="chip" type="button">輕量</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div id="pdf-ready-box" class="pdf-ready-box">準備生成 PDF...</div>
+          <button id="btn-share-ios" class="btn-block primary" type="button">
+            <svg class="svg-ico" viewBox="0 0 24 24">
+              <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+              <polyline points="16 6 12 2 8 6" />
+              <line x1="12" y1="2" x2="12" y2="15" />
+            </svg>
+            <span>儲存至 iCloud Drive / NAS（iOS 檔案）</span>
+          </button>
+          <button id="btn-download-pdf" class="btn-block" type="button">
+            <svg class="svg-ico" viewBox="0 0 24 24">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>直接下載 PDF 到裝置</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== MODAL: SINGLE-PAGE PRECISION EDITOR ==================== -->
+    <div id="modal-editor" class="modal-backdrop hidden">
+      <header class="top-bar">
+        <button id="btn-editor-cancel" class="pill-btn" type="button">取消</button>
+        <div class="brand-title"><span id="editor-title">精修第 1 頁</span></div>
+        <button id="btn-editor-save" class="pill-btn primary" type="button">儲存套用</button>
+      </header>
+
+      <div class="sub-bar">
+        <div class="chip-row">
+          <button class="chip active" data-edtab="crop" type="button">裁切調角</button>
+          <button class="chip" data-edtab="split" type="button">雙頁一開二</button>
+          <button class="chip" data-edtab="color" type="button">色彩與去底</button>
+        </div>
+        <button id="btn-editor-rotate" class="chip" type="button">
+          <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+          <span>旋轉 90°</span>
+        </button>
+      </div>
+
+      <div id="editor-stage" class="editor-stage">
+        <div class="editor-canvas-wrap">
+          <canvas id="editor-canvas"></canvas>
+          <svg id="editor-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+            <polygon id="ed-quad-poly" class="quad-poly" points="80,60 920,60 920,940 80,940"></polygon>
+            <line id="ed-gutter-line" class="gutter-line hidden" x1="500" y1="0" x2="500" y2="1000"></line>
+          </svg>
+          <div id="ed-handles" class="handles-layer">
+            <button class="corner-dot" data-edcorner="0" type="button" aria-label="左上角"></button>
+            <button class="corner-dot" data-edcorner="1" type="button" aria-label="右上角"></button>
+            <button class="corner-dot" data-edcorner="2" type="button" aria-label="右下角"></button>
+            <button class="corner-dot" data-edcorner="3" type="button" aria-label="左下角"></button>
+          </div>
+        </div>
+        <canvas id="ed-loupe" class="loupe-canvas hidden" width="112" height="112"></canvas>
+      </div>
+
+      <div class="editor-controls">
+        <div id="ed-panel-crop" class="chip-row" style="justify-content:space-between;flex-wrap:wrap;">
+          <button id="btn-ed-autoquad" class="pill-btn" type="button">自動重認紙邊</button>
+          <button id="btn-ed-setlock" class="pill-btn warn-active" type="button">設為全局鎖定框</button>
+        </div>
+
+        <div id="ed-panel-split" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="slider-inline">
+            <span>中縫位置</span>
+            <input id="ed-gutter-slider" type="range" min="35" max="65" step="0.5" value="50" />
+            <span id="ed-gutter-val" class="slider-val">50%</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div class="chip-row">
+              <button id="btn-ed-split-ltr" class="chip active" type="button">左 → 右</button>
+              <button id="btn-ed-split-rtl" class="chip" type="button">右 → 左 (直排)</button>
+            </div>
+            <button id="btn-ed-exec-split" class="pill-btn primary" type="button">確認一開二（拆成兩頁）</button>
+          </div>
+        </div>
+
+        <div id="ed-panel-color" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+          <div class="filter-pills" id="ed-filter-pills">
+            <button class="seg-btn active" data-edfilter="natural-color" type="button">自然護色</button>
+            <button class="seg-btn" data-edfilter="bw-print" type="button">黑白印卷</button>
+            <button class="seg-btn" data-edfilter="grayscale" type="button">清晰灰階</button>
+            <button class="seg-btn" data-edfilter="original" type="button">原圖直出</button>
+          </div>
+          <div class="slider-inline">
+            <span>白底淨化</span>
+            <input id="ed-strength" type="range" min="0" max="100" step="5" value="55" />
+            <span id="ed-strength-val" class="slider-val">55</span>
+          </div>
+          <div class="slider-inline">
+            <span>曝光微調</span>
+            <input id="ed-exposure" type="range" min="-30" max="30" step="2" value="0" />
+            <span id="ed-exposure-val" class="slider-val">0</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL: ICLOUD & SYNOLOGY NAS GUIDE ==================== -->
+    <div id="modal-guide" class="modal-backdrop hidden">
+      <header class="top-bar">
+        <div class="brand-title"><span>iCloud / Synology NAS 歸檔教學</span></div>
+        <button id="btn-close-guide" class="pill-btn primary" type="button">明白</button>
+      </header>
+      <div class="guide-body">
+        <div class="guide-step">
+          <h4>1. 一鍵直接存入 iCloud Drive</h4>
+          <p>按「儲存至 iCloud Drive / NAS」後，於 iPhone 分享選單點 <strong>「儲存到檔案」</strong> → 揀選你的 iCloud 資料夾（例如 <code>教材掃描</code>），以後 iOS 會自動記住上次儲存位置，兩下即歸檔。</p>
+        </div>
+        <div class="guide-step">
+          <h4>2. 直連 Synology NAS（屋企／區域網路內）</h4>
+          <ol>
+            <li>打開 iPhone 原生 <strong>「檔案」App</strong> → 右上角「…」→ <strong>「連接伺服器」</strong>。</li>
+            <li>輸入 <code>smb://你的NAS區網IP</code>（或 QuickConnect / Tailscale IP），用 Synology 帳號登入一次。</li>
+            <li>之後喺本 App 按「儲存到檔案」，就可以直接揀 Synology NAS 共用資料夾存入！</li>
+          </ol>
+        </div>
+        <div class="guide-step">
+          <h4>3. 喺街外上堂用 Synology Drive / Google Drive</h4>
+          <p>如果 iPhone 已裝 <strong>Synology Drive</strong> 或 <strong>Google Drive</strong> App，喺分享選單直接揀「儲存到檔案」入面嘅 Synology Drive 資料夾，或者先存 iCloud，返到屋企 Mac / NAS 自動 Cloud Sync 同步。</p>
+        </div>
+        <div class="guide-step">
+          <h4>4. 加至 iPhone 主畫面（全螢幕離線 App）</h4>
+          <p>用 Safari 開啟本網頁 → 按底部「分享」圖示 → <strong>「加至主畫面」</strong>，以後就算課室收唔到訊號都可以極速離線掃描！</p>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

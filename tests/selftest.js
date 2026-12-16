@@ -1,0 +1,353 @@
+import { detectDocumentQuad } from '../src/cv-quad.js';
+import { QuadStabilizer, maxCornerDrift } from '../src/stabilizer.js';
+import { warpPerspectiveToImageData } from '../src/cv-warp.js';
+import { enhanceImageData } from '../src/cv-enhance.js';
+import { detectBookGutter, splitBookImageData } from '../src/cv-book.js';
+import { buildPdfFromJpegPages } from '../src/pdf-writer.js';
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+}
+
+async function canvasToJpegBytes(canvas, q = 0.88) {
+  const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', q));
+  const buf = await blob.arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+// -------------------------------------------------------------------------
+// Test 1: 3-Stage Quad Stabilizer Anti-Jitter & Anti-Jump
+// -------------------------------------------------------------------------
+async function testStabilizer() {
+  const stab = new QuadStabilizer({ isBookMode: false });
+  const baseQuad = [
+    { x: 0.1, y: 0.1 },
+    { x: 0.9, y: 0.1 },
+    { x: 0.9, y: 0.9 },
+    { x: 0.1, y: 0.9 },
+  ];
+
+  // Frame 1: Initialize
+  const r0 = stab.update({ quad: baseQuad, score: 0.9, isFallback: false });
+  assert(maxCornerDrift(r0.quad, baseQuad) === 0, 'Initial frame should anchor cleanly');
+
+  // Micro-noise (<1.8% diagonal) -> ZERO drift in output
+  const jitterQuad = baseQuad.map((p, i) => ({
+    x: p.x + (i % 2 === 0 ? 0.009 : -0.008),
+    y: p.y + (i < 2 ? 0.007 : -0.006),
+  }));
+  const r1 = stab.update({ quad: jitterQuad, score: 0.9, isFallback: false });
+  assert(
+    maxCornerDrift(r1.quad, baseQuad) === 0,
+    `Deadzone failed: expected 0 drift, got ${maxCornerDrift(r1.quad, baseQuad)}`
+  );
+
+  // Single-frame 25% wild jump -> MUST be rejected
+  const wildQuad = [
+    { x: 0.35, y: 0.35 },
+    { x: 0.75, y: 0.35 },
+    { x: 0.75, y: 0.75 },
+    { x: 0.35, y: 0.75 },
+  ];
+  const rWild = stab.update({ quad: wildQuad, score: 0.85, isFallback: false });
+  assert(
+    maxCornerDrift(rWild.quad, baseQuad) === 0,
+    'Single-frame wild jump should be completely rejected'
+  );
+
+  // Sustained 5-frame valid shift -> accepted smoothly after confirmFrames (4)
+  const movedQuad = [
+    { x: 0.25, y: 0.2 },
+    { x: 0.85, y: 0.2 },
+    { x: 0.85, y: 0.85 },
+    { x: 0.25, y: 0.85 },
+  ];
+  let rMove;
+  for (let f = 0; f < 5; f++) {
+    rMove = stab.update({ quad: movedQuad, score: 0.9, isFallback: false });
+  }
+  assert(
+    maxCornerDrift(rMove.quad, movedQuad) < 0.01,
+    `Sustained shift was not accepted after 5 frames: drift=${maxCornerDrift(rMove.quad, movedQuad)}`
+  );
+
+  return 'Micro-jitter drift = 0.000, 1-frame 25% jump rejected, 5-frame sustained shift accepted.';
+}
+
+// -------------------------------------------------------------------------
+// Test 2: Worksheet Quad Detection with Dark Inner Table
+// -------------------------------------------------------------------------
+async function testWorksheetQuadDetection() {
+  const w = 600;
+  const h = 800;
+  const c = makeCanvas(w, h);
+  const ctx = c.getContext('2d');
+
+  // Dark textured desk background
+  ctx.fillStyle = '#251c16';
+  ctx.fillRect(0, 0, w, h);
+
+  const trueCorners = [
+    { x: 0.12, y: 0.09 },
+    { x: 0.87, y: 0.12 },
+    { x: 0.91, y: 0.9 },
+    { x: 0.09, y: 0.88 },
+  ];
+
+  ctx.beginPath();
+  ctx.moveTo(trueCorners[0].x * w, trueCorners[0].y * h);
+  ctx.lineTo(trueCorners[1].x * w, trueCorners[1].y * h);
+  ctx.lineTo(trueCorners[2].x * w, trueCorners[2].y * h);
+  ctx.lineTo(trueCorners[3].x * w, trueCorners[3].y * h);
+  ctx.closePath();
+  ctx.fillStyle = '#ebedf2';
+  ctx.fill();
+
+  // Prominent dark table + text lines INSIDE paper (must NOT hijack corner detection)
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(w * 0.22, h * 0.25, w * 0.56, h * 0.45);
+  for (let i = 1; i <= 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo(w * 0.22, h * (0.25 + i * 0.09));
+    ctx.lineTo(w * 0.78, h * (0.25 + i * 0.09));
+    ctx.stroke();
+  }
+
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const res = detectDocumentQuad(imgData, { isBookMode: false, maxDim: 320 });
+  assert(!res.isFallback, 'Worksheet quad returned fallback unexpectedly');
+
+  let maxErr = 0;
+  for (let i = 0; i < 4; i++) {
+    const err = Math.hypot(res.quad[i].x - trueCorners[i].x, res.quad[i].y - trueCorners[i].y);
+    if (err > maxErr) maxErr = err;
+  }
+  assert(maxErr < 0.05, `Corner error too high (${maxErr.toFixed(4)} >= 0.05)`);
+  return `Detected outer worksheet corners with max normalized error ${maxErr.toFixed(4)} (< 0.05).`;
+}
+
+// -------------------------------------------------------------------------
+// Test 3: Highlight-Safe Color Filter (Anti-Overexposure & Pastel Safety)
+// -------------------------------------------------------------------------
+async function testHighlightSafeEnhance() {
+  const w = 480;
+  const h = 360;
+  const c = makeCanvas(w, h);
+  const ctx = c.getContext('2d');
+
+  // Shadowed white paper background: 170 on left -> 235 on right
+  const grad = ctx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, 'rgb(170, 170, 170)');
+  grad.addColorStop(1, 'rgb(235, 235, 235)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Pastel Yellow Highlighter, Pastel Blue Box, Pastel Pink Ink
+  ctx.fillStyle = 'rgb(250, 244, 155)';
+  ctx.fillRect(40, 60, 110, 80);
+
+  ctx.fillStyle = 'rgb(205, 232, 250)';
+  ctx.fillRect(180, 60, 110, 80);
+
+  ctx.fillStyle = 'rgb(250, 205, 220)';
+  ctx.fillRect(320, 60, 110, 80);
+
+  const srcImg = ctx.getImageData(0, 0, w, h);
+  const out = enhanceImageData(srcImg, {
+    filter: 'natural-color',
+    strength: 65,
+    exposure: 0,
+  });
+
+  const sampleRGB = (x, y) => {
+    const i = (y * w + x) * 4;
+    return [out.data[i], out.data[i + 1], out.data[i + 2]];
+  };
+
+  // Shadowed left gray paper lifted above 225 cleanly
+  const shadowPaper = sampleRGB(20, 260);
+  const shadowLum = 0.299 * shadowPaper[0] + 0.587 * shadowPaper[1] + 0.114 * shadowPaper[2];
+  assert(shadowLum >= 225, `Shadow paper not lifted enough: ${shadowLum.toFixed(1)}`);
+
+  // Verify ZERO clipped pure white [255,255,255] pixels anywhere!
+  let clippedCount = 0;
+  for (let i = 0; i < out.data.length; i += 4) {
+    if (out.data[i] === 255 && out.data[i + 1] === 255 && out.data[i + 2] === 255) {
+      clippedCount++;
+    }
+  }
+  assert(clippedCount === 0, `Found ${clippedCount} overexposed [255,255,255] clipped pixels`);
+
+  // Verify all 3 pastel patches retain chroma (maxC - minC >= 20)
+  const patches = [
+    { name: 'Yellow Highlighter', pt: [95, 100] },
+    { name: 'Pastel Blue Box', pt: [235, 100] },
+    { name: 'Pink Ink', pt: [375, 100] },
+  ];
+  const details = [];
+  for (const p of patches) {
+    const [r, g, b] = sampleRGB(p.pt[0], p.pt[1]);
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    assert(chroma >= 20, `${p.name} bleached! rgb=(${r},${g},${b}), chroma=${chroma}`);
+    details.push(`${p.name}:(${r},${g},${b})`);
+  }
+
+  return `Shadow lifted to Y=${shadowLum.toFixed(1)}, 0 clipped white pixels, chroma preserved [${details.join(', ')}].`;
+}
+
+// -------------------------------------------------------------------------
+// Test 4: Book Spread Gutter Detection & Split (LTR & RTL)
+// -------------------------------------------------------------------------
+async function testBookGutterSplit() {
+  const w = 640;
+  const h = 440;
+  const c = makeCanvas(w, h);
+  const ctx = c.getContext('2d');
+
+  ctx.fillStyle = '#eff1f5';
+  ctx.fillRect(0, 0, w, h);
+
+  // Darkened spine crease slightly right of center (x = 0.515)
+  const spineX = w * 0.515;
+  const spineGrad = ctx.createLinearGradient(spineX - 24, 0, spineX + 24, 0);
+  spineGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  spineGrad.addColorStop(0.5, 'rgba(30,35,45,0.5)');
+  spineGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = spineGrad;
+  ctx.fillRect(spineX - 24, 0, 48, h);
+
+  // Distinct color markers on left vs right page to prove order
+  ctx.fillStyle = '#dc2626'; // Left = Red block
+  ctx.fillRect(80, 150, 80, 80);
+  ctx.fillStyle = '#2563eb'; // Right = Blue block
+  ctx.fillRect(w - 160, 150, 80, 80);
+
+  const spreadImg = ctx.getImageData(0, 0, w, h);
+  const gutter = detectBookGutter(spreadImg);
+  assert(
+    gutter >= 0.46 && gutter <= 0.55,
+    `Gutter out of expected range [0.46..0.55]: ${gutter.toFixed(3)}`
+  );
+
+  const ltr = splitBookImageData(spreadImg, { gutterRatio: gutter, direction: 'ltr' });
+  const rtl = splitBookImageData(spreadImg, { gutterRatio: gutter, direction: 'rtl' });
+
+  const hasColor = (imgData, target) => {
+    let hits = 0;
+    for (let i = 0; i < imgData.data.length; i += 4) {
+      const r = imgData.data[i];
+      const g = imgData.data[i + 1];
+      const b = imgData.data[i + 2];
+      if (target === 'red' && r > 180 && b < 80) hits++;
+      if (target === 'blue' && b > 180 && r < 80) hits++;
+    }
+    return hits > 100;
+  };
+
+  assert(hasColor(ltr[0], 'red') && hasColor(ltr[1], 'blue'), 'LTR split order wrong');
+  assert(hasColor(rtl[0], 'blue') && hasColor(rtl[1], 'red'), 'RTL split order wrong');
+
+  return `Gutter detected at ${(gutter * 100).toFixed(1)}%, LTR=[Left,Right] and RTL=[Right,Left] verified.`;
+}
+
+// -------------------------------------------------------------------------
+// Test 5: Binary PDF 1.4 Output + Duplex Even-Page Blank Padding
+// -------------------------------------------------------------------------
+async function testPdfWriterAndEvenPadding() {
+  const c = makeCanvas(240, 320);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, 240, 320);
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(30, 40, 180, 24);
+  const jpegBytes = await canvasToJpegBytes(c, 0.85);
+
+  const threePages = [
+    { jpegBytes, width: 240, height: 320 },
+    { jpegBytes, width: 240, height: 320 },
+    { jpegBytes, width: 240, height: 320 },
+  ];
+
+  const evenRes = buildPdfFromJpegPages(threePages, {
+    pageMode: 'a4-fit',
+    padToEven: true,
+    title: 'Selftest_Duplex',
+  });
+  assert(evenRes.finalPageCount === 4, `Expected 4 pages, got ${evenRes.finalPageCount}`);
+  assert(evenRes.paddedBlankCount === 1, `Expected 1 padded blank, got ${evenRes.paddedBlankCount}`);
+
+  const oddRes = buildPdfFromJpegPages(threePages, {
+    pageMode: 'a4-fit',
+    padToEven: false,
+    title: 'Selftest_NoPad',
+  });
+  assert(oddRes.finalPageCount === 3, `Expected 3 pages, got ${oddRes.finalPageCount}`);
+
+  const head = new TextDecoder('ascii').decode(evenRes.pdfBytes.slice(0, 8));
+  const tail = new TextDecoder('ascii').decode(evenRes.pdfBytes.slice(-16));
+  assert(head === '%PDF-1.4', `Bad PDF header: ${head}`);
+  assert(tail.includes('%%EOF'), `Missing %%EOF trailer: ${tail}`);
+
+  // Also test perspective warp helper sanity
+  const warped = warpPerspectiveToImageData(
+    ctx.getImageData(0, 0, 240, 320),
+    [
+      { x: 0.1, y: 0.1 },
+      { x: 0.9, y: 0.1 },
+      { x: 0.9, y: 0.9 },
+      { x: 0.1, y: 0.9 },
+    ],
+    400
+  );
+  assert(warped.width > 100 && warped.height > 100, 'Perspective warp output invalid');
+
+  return `3 pages -> padToEven=true emitted 4-page %PDF-1.4 (${evenRes.pdfBytes.byteLength} bytes), padToEven=false emitted 3 pages.`;
+}
+
+// -------------------------------------------------------------------------
+// Runner
+// -------------------------------------------------------------------------
+async function runAll() {
+  const tests = [
+    ['1. Stabilizer Anti-Jitter & Anti-Jump', testStabilizer],
+    ['2. Worksheet Quad Detection (Dark Inner Table)', testWorksheetQuadDetection],
+    ['3. Highlight-Safe Natural Color (Anti-Overexposure)', testHighlightSafeEnhance],
+    ['4. Book Spread Gutter Detection & LTR/RTL Split', testBookGutterSplit],
+    ['5. PDF-1.4 Writer + Even-Page Duplex Padding', testPdfWriterAndEvenPadding],
+  ];
+
+  const resultsEl = document.getElementById('results');
+  const summaryEl = document.getElementById('summary');
+  let passed = 0;
+
+  for (const [name, fn] of tests) {
+    const card = document.createElement('div');
+    card.className = 'case';
+    try {
+      const detail = await fn();
+      passed++;
+      card.innerHTML = `<span class="badge pass">PASS</span><strong>${name}</strong><pre>${detail}</pre>`;
+    } catch (err) {
+      card.innerHTML = `<span class="badge fail">FAIL</span><strong>${name}</strong><pre>${err?.stack || err}</pre>`;
+    }
+    resultsEl.appendChild(card);
+  }
+
+  const allPassed = passed === tests.length;
+  summaryEl.className = `summary ${allPassed ? 'pass' : 'fail'}`;
+  summaryEl.textContent = allPassed
+    ? `PASS: ${passed}/${tests.length} automated tests succeeded.`
+    : `FAIL: ${passed}/${tests.length} tests succeeded.`;
+
+  window.__SELFTEST_SUMMARY__ = { passed, total: tests.length, allPassed };
+}
+
+runAll();

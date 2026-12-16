@@ -1,0 +1,31 @@
+{
+  "name": "Terry Sir 掃描神器",
+  "short_name": "Terry掃描",
+  "description": "專為課堂試卷與書本設計嘅零廣告離線掃描器：防跳穩定認邊、自然護色防過曝、跨頁一開二、偶數雙面印與一鍵存 iCloud / NAS。",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0B1120",
+  "theme_color": "#0B1120",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
