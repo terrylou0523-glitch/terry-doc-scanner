@@ -106,8 +106,8 @@ input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: calc(10px + var(--safe-top)) 12px 10px;
+  gap: 6px;
+  padding: calc(10px + var(--safe-top)) 10px 10px;
   background: rgba(7, 11, 20, 0.92);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
@@ -117,11 +117,12 @@ input {
 .brand-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   font-weight: 700;
-  font-size: 15px;
+  font-size: 13.5px;
   letter-spacing: -0.2px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .brand-badge {
@@ -139,26 +140,35 @@ input {
 .top-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
   flex-wrap: nowrap;
   justify-content: flex-end;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.top-actions::-webkit-scrollbar {
+  display: none;
 }
 
 .pill-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  min-height: 34px;
-  padding: 5px 11px;
+  gap: 3px;
+  min-height: 32px;
+  padding: 4px 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: rgba(30, 41, 59, 0.75);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -251,6 +261,12 @@ input {
   fill: rgba(251, 191, 36, 0.05);
   stroke: #fbbf24;
   stroke-width: 2.25;
+}
+
+.quad-poly.counting {
+  fill: rgba(52, 211, 153, 0.08);
+  stroke: #34d399;
+  stroke-width: 2.5;
 }
 
 .quad-poly.fallback {
@@ -356,6 +372,44 @@ input {
 
 .status-dot.tracking {
   background: #38bdf8;
+}
+
+.status-dot.counting {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+}
+
+.auto-countdown-hud {
+  position: absolute;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  background: rgba(7, 11, 20, 0.68);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 2px solid rgba(52, 211, 153, 0.85);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55), 0 0 24px rgba(52, 211, 153, 0.28);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 12;
+  color: #ecfdf5;
+}
+
+.auto-countdown-num {
+  font-size: 28px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.auto-countdown-sub {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: #6ee7b7;
+  margin-top: 2px;
 }
 
 /* Floating Preset & Book Order Bar inside Viewfinder */
@@ -699,9 +753,38 @@ input[type="range"]::-webkit-slider-thumb {
   transform: scale(0.95);
 }
 
+.shutter-wrap {
+  position: relative;
+  width: 78px;
+  height: 78px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.shutter-progress-svg {
+  position: absolute;
+  inset: 0;
+  width: 78px;
+  height: 78px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  z-index: 2;
+}
+
+#shutter-progress-ring {
+  fill: none;
+  stroke: #34d399;
+  stroke-width: 3.5;
+  stroke-linecap: round;
+  stroke-dasharray: 226.2;
+  stroke-dashoffset: 226.2;
+  transition: stroke-dashoffset 0.16s linear;
+}
+
 .shutter-btn {
-  width: 72px;
-  height: 72px;
+  width: 70px;
+  height: 70px;
   border-radius: 50%;
   border: 3px solid rgba(255, 255, 255, 0.9);
   background: transparent;

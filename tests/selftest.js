@@ -4,6 +4,7 @@ import { warpPerspectiveToImageData } from '../src/cv-warp.js';
 import { enhanceImageData } from '../src/cv-enhance.js';
 import { detectBookGutter, splitBookImageData } from '../src/cv-book.js';
 import { buildPdfFromJpegPages } from '../src/pdf-writer.js';
+import { AutoShutterController, computeQuadPatchFingerprint } from '../src/auto-shutter.js';
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -313,6 +314,92 @@ async function testPdfWriterAndEvenPadding() {
 }
 
 // -------------------------------------------------------------------------
+// Test 6: Auto-Shutter 3s Countdown, Motion Reset & Page-Turn Re-Arm
+// -------------------------------------------------------------------------
+async function testAutoShutter3s() {
+  const auto = new AutoShutterController({ holdDurationMs: 3000 });
+  const qA = [
+    { x: 0.1, y: 0.1 },
+    { x: 0.9, y: 0.1 },
+    { x: 0.9, y: 0.9 },
+    { x: 0.1, y: 0.9 },
+  ];
+
+  // Create two distinct synthetic page images (Page 1 bright sheet vs Page 2 darker diagram)
+  const makePageImg = (bg, barColor) => {
+    const c = makeCanvas(160, 200);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 160, 200);
+    ctx.fillStyle = barColor;
+    ctx.fillRect(30, 50, 100, 80);
+    return ctx.getImageData(0, 0, 160, 200);
+  };
+  const page1Img = makePageImg('#f1f5f9', '#1e293b');
+  const page2Img = makePageImg('#cbd5e1', '#0f766e');
+  const fp1 = computeQuadPatchFingerprint(page1Img, qA);
+  const fp2 = computeQuadPatchFingerprint(page2Img, qA);
+
+  // 1. Fallback / low-score detection must NOT start countdown
+  let step = auto.update({
+    nowMs: 100,
+    detection: { quad: qA, score: 0, isFallback: true },
+    stabilizerResult: { quad: qA, status: 'fallback' },
+    fingerprint: fp1,
+  });
+  assert(step.state === 'searching', `Expected searching on fallback, got ${step.state}`);
+
+  // 2. Accurate stable detection triggers 3.0s countdown -> 3 -> 2 -> 1 -> fired
+  const goodDet = { quad: qA, score: 0.82, isFallback: false };
+  const stableRes = { quad: qA, status: 'stable', stableFrames: 5 };
+
+  step = auto.update({ nowMs: 1000, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp1 });
+  assert(step.state === 'counting' && step.remainingSec === 3, `Expected counting 3s, got ${JSON.stringify(step)}`);
+
+  step = auto.update({ nowMs: 2050, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp1 });
+  assert(step.state === 'counting' && step.remainingSec === 2, `Expected counting 2s, got ${JSON.stringify(step)}`);
+
+  step = auto.update({ nowMs: 3100, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp1 });
+  assert(step.state === 'counting' && step.remainingSec === 1, `Expected counting 1s, got ${JSON.stringify(step)}`);
+
+  step = auto.update({ nowMs: 3900, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp1 });
+  assert(step.state === 'counting' && step.remainingSec === 1, `Expected counting before 3000ms elapsed, got ${step.state}`);
+
+  step = auto.update({ nowMs: 4000, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp1 });
+  assert(step.state === 'fired', `Expected fired at 3000ms elapsed, got ${step.state}`);
+
+  // 3. Same unchanged page must stay in waiting-flip (never double-fire)
+  step = auto.update({ nowMs: 4500, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp1 });
+  assert(step.state === 'waiting-flip', `Expected waiting-flip at 4500ms, got ${step.state}`);
+  step = auto.update({ nowMs: 9000, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp1 });
+  assert(step.state === 'waiting-flip', `Must not re-fire on unchanged page at 9000ms, got ${step.state}`);
+
+  // 4. Flipping to page 2 re-arms on the flip transition frame, then starts counting once page 2 settles;
+  //    mid-countdown movement (>0.04 drift) resets countdown; holding steady 3s fires #2
+  step = auto.update({ nowMs: 9200, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp2 });
+  assert(step.state === 'searching', `Expected re-arm searching on flip transition frame, got ${step.state}`);
+  step = auto.update({ nowMs: 9360, detection: goodDet, stabilizerResult: stableRes, fingerprint: fp2 });
+  assert(step.state === 'counting' && step.remainingSec === 3, `Expected re-armed counting on settled page 2, got ${step.state}`);
+
+  // Sudden camera drift mid-countdown must reset!
+  const shiftedQuad = qA.map((p) => ({ x: p.x + 0.06, y: p.y + 0.06 }));
+  step = auto.update({
+    nowMs: 10500,
+    detection: { quad: shiftedQuad, score: 0.8, isFallback: false },
+    stabilizerResult: { quad: shiftedQuad, status: 'stable' },
+    fingerprint: fp2,
+  });
+  assert(step.state === 'searching', `Expected reset to searching on >2.5% drift, got ${step.state}`);
+
+  // Hold steady on new position for 3000ms -> fires shot #2
+  auto.update({ nowMs: 11000, detection: { quad: shiftedQuad, score: 0.8, isFallback: false }, stabilizerResult: { quad: shiftedQuad, status: 'stable' }, fingerprint: fp2 });
+  step = auto.update({ nowMs: 14000, detection: { quad: shiftedQuad, score: 0.8, isFallback: false }, stabilizerResult: { quad: shiftedQuad, status: 'stable' }, fingerprint: fp2 });
+  assert(step.state === 'fired', `Expected shot #2 to fire after steady 3s, got ${step.state}`);
+
+  return 'Fallback ignored, 3->2->1s countdown fired at 3000ms, duplicate blocked until page flip, mid-countdown drift reset, shot #2 fired.';
+}
+
+// -------------------------------------------------------------------------
 // Runner
 // -------------------------------------------------------------------------
 async function runAll() {
@@ -322,6 +409,7 @@ async function runAll() {
     ['3. Highlight-Safe Natural Color (Anti-Overexposure)', testHighlightSafeEnhance],
     ['4. Book Spread Gutter Detection & LTR/RTL Split', testBookGutterSplit],
     ['5. PDF-1.4 Writer + Even-Page Duplex Padding', testPdfWriterAndEvenPadding],
+    ['6. Auto-Shutter 3s Countdown, Motion Reset & Page-Turn Re-Arm', testAutoShutter3s],
   ];
 
   const resultsEl = document.getElementById('results');

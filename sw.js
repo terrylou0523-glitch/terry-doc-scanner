@@ -1,10 +1,11 @@
-const CACHE_NAME = 'terry-scanner-v3';
+const CACHE_NAME = 'terry-scanner-v5';
 const ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './styles/app.css',
   './src/app.js',
+  './src/auto-shutter.js',
   './src/cv-quad.js',
   './src/stabilizer.js',
   './src/cv-warp.js',

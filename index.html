@@ -28,9 +28,17 @@
               <path d="M7 12h10" />
             </svg>
           </span>
-          <span>Terry Sir 掃描</span>
+          <span>掃描</span>
         </div>
         <div class="top-actions">
+          <button id="btn-auto-shutter" class="pill-btn active" type="button" title="認準紙邊穩定 3 秒自動拍攝">
+            <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
+              <circle cx="12" cy="13" r="8" />
+              <path d="M12 9v4l2.5 2" />
+              <path d="M9 2h6" />
+            </svg>
+            <span>3s自動</span>
+          </button>
           <button id="btn-lock-frame" class="pill-btn" type="button" title="鎖定框後連影多頁唔會跳">
             <svg class="svg-ico svg-ico-sm" viewBox="0 0 24 24">
               <rect x="4" y="11" width="16" height="9" rx="2" />
@@ -71,6 +79,10 @@
         </div>
 
         <canvas id="live-loupe" class="loupe-canvas hidden" width="112" height="112"></canvas>
+        <div id="auto-countdown-hud" class="auto-countdown-hud hidden">
+          <span id="auto-countdown-num" class="auto-countdown-num">3</span>
+          <span class="auto-countdown-sub">AUTO</span>
+        </div>
         <div id="shutter-flash" class="shutter-flash"></div>
 
         <div class="status-hud">
@@ -173,9 +185,14 @@
           </button>
         </div>
 
-        <button id="btn-shutter" class="shutter-btn" type="button" aria-label="拍攝掃描">
-          <span class="shutter-core"></span>
-        </button>
+        <div class="shutter-wrap">
+          <svg id="shutter-progress-svg" class="shutter-progress-svg" viewBox="0 0 78 78" aria-hidden="true">
+            <circle id="shutter-progress-ring" cx="39" cy="39" r="36"></circle>
+          </svg>
+          <button id="btn-shutter" class="shutter-btn" type="button" aria-label="拍攝掃描">
+            <span class="shutter-core"></span>
+          </button>
+        </div>
 
         <div class="dock-right">
           <button id="btn-go-review" class="pages-cta" type="button" disabled>

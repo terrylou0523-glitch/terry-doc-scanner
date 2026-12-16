@@ -14,6 +14,7 @@ import {
   presetQuad,
 } from './cv-quad.js';
 import { QuadStabilizer } from './stabilizer.js';
+import { AutoShutterController, computeQuadPatchFingerprint } from './auto-shutter.js';
 import { rotateImageData90, warpPerspectiveToImageData } from './cv-warp.js';
 import { enhanceImageData } from './cv-enhance.js';
 import { detectBookGutter, splitBookImageData } from './cv-book.js';
@@ -40,11 +41,14 @@ const state = {
   settings: loadSettings(),
   naming: new NamingManager(),
   stabilizer: new QuadStabilizer({ isBookMode: false }),
+  autoShutter: new AutoShutterController({ holdDurationMs: 3000 }),
   pages: [],
   activeView: 'scan',
   stream: null,
   track: null,
   hasLiveCamera: false,
+  isCapturingShot: false,
+  lastFingerprint: null,
   detectTimer: null,
   queuePending: 0,
   queueChain: Promise.resolve(),
@@ -71,6 +75,7 @@ const els = {
   viewReview: $('view-review'),
   viewExport: $('view-export'),
 
+  btnAutoShutter: $('btn-auto-shutter'),
   btnLockFrame: $('btn-lock-frame'),
   btnBookMode: $('btn-book-mode'),
   btnEvToggle: $('btn-ev-toggle'),
@@ -88,6 +93,9 @@ const els = {
   liveQuadPoly: $('live-quad-poly'),
   liveGutterLine: $('live-gutter-line'),
   liveLoupe: $('live-loupe'),
+  autoCountdownHud: $('auto-countdown-hud'),
+  autoCountdownNum: $('auto-countdown-num'),
+  shutterProgressRing: $('shutter-progress-ring'),
   shutterFlash: $('shutter-flash'),
   statusPill: $('status-pill'),
   queuePill: $('queue-pill'),
@@ -522,9 +530,13 @@ function switchView(name) {
   els.viewExport.classList.toggle('hidden', name !== 'export');
 
   if (name === 'scan') {
+    state.autoShutter.reset();
+    renderAutoCountdownUI(null);
     if (state.hasLiveCamera) startDetectionLoop();
     updateQueueHud();
   } else {
+    state.autoShutter.reset();
+    renderAutoCountdownUI(null);
     stopDetectionLoop();
   }
 
@@ -542,10 +554,25 @@ function switchView(name) {
 // Live Camera, Anti-Jitter Overlay & Interactive Loupe
 // =========================================================================
 
-function renderLiveOverlay(quad, status) {
+function renderAutoCountdownUI(autoStep) {
+  const ringCircumference = 226.2;
+  if (!state.settings.autoShutter || !autoStep || autoStep.state !== 'counting') {
+    els.autoCountdownHud.classList.add('hidden');
+    els.shutterProgressRing.style.strokeDashoffset = String(ringCircumference);
+    return;
+  }
+  els.autoCountdownNum.textContent = String(autoStep.remainingSec);
+  els.autoCountdownHud.classList.remove('hidden');
+  const offset = ringCircumference * (1 - Math.max(0, Math.min(1, autoStep.progress)));
+  els.shutterProgressRing.style.strokeDashoffset = offset.toFixed(2);
+}
+
+function renderLiveOverlay(quad, status, autoStep = null) {
   const pts = quad.map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`).join(' ');
   els.liveQuadPoly.setAttribute('points', pts);
-  els.liveQuadPoly.classList.toggle('locked', status === 'locked');
+  const isCounting = Boolean(state.settings.autoShutter && autoStep?.state === 'counting');
+  els.liveQuadPoly.classList.toggle('locked', status === 'locked' && !isCounting);
+  els.liveQuadPoly.classList.toggle('counting', isCounting);
   els.liveQuadPoly.classList.toggle('fallback', status === 'fallback');
 
   const handles = els.liveHandles.querySelectorAll('.corner-dot');
@@ -569,12 +596,20 @@ function renderLiveOverlay(quad, status) {
     els.liveGutterLine.classList.add('hidden');
   }
 
+  renderAutoCountdownUI(autoStep);
+
   const bookSuffix = state.settings.isBookMode
     ? ` · 雙頁(${state.settings.bookDirection === 'rtl' ? '右→左' : '左→右'})`
     : '';
   let dotClass = 'status-dot';
   let statusText = `用預設框（可鎖定或拖角）${bookSuffix}`;
-  if (status === 'locked') {
+  if (state.settings.autoShutter && autoStep?.state === 'counting') {
+    dotClass = 'status-dot counting';
+    statusText = `已認準紙邊 · ${autoStep.remainingSec} 秒自動拍${bookSuffix}`;
+  } else if (state.settings.autoShutter && autoStep?.state === 'waiting-flip') {
+    dotClass = 'status-dot stable';
+    statusText = `已自動拍下 · 請翻下一頁${bookSuffix}`;
+  } else if (status === 'locked') {
     dotClass = 'status-dot locked';
     statusText = `已鎖定固定框${bookSuffix}`;
   } else if (status === 'stable') {
@@ -589,10 +624,46 @@ function renderLiveOverlay(quad, status) {
 
 let detectCanvas = null;
 
+async function triggerLiveCapture({ isAuto = false } = {}) {
+  if (!state.hasLiveCamera || state.isCapturingShot) return;
+  state.isCapturingShot = true;
+  try {
+    els.shutterFlash.classList.add('on');
+    setTimeout(() => els.shutterFlash.classList.remove('on'), 120);
+
+    const shotQuad = cloneQuad(state.stabilizer.currentQuad);
+    const shotBookMode = state.settings.isBookMode;
+    const shotBookDir = state.settings.bookDirection;
+    const shotFilter = state.settings.filter;
+    const shotStrength = state.settings.strength;
+    const shotExposure = state.settings.exposure;
+
+    if (!isAuto && state.settings.autoShutter) {
+      state.autoShutter.notifyManualShot(state.lastFingerprint, shotQuad);
+      renderAutoCountdownUI(null);
+    }
+
+    const blob = await captureVisibleVideoBlob(0.92);
+    if (!blob) return;
+
+    enqueueJob(() =>
+      processCapturedSourceBlob(blob, shotQuad, {
+        isBookMode: shotBookMode,
+        bookDirection: shotBookDir,
+        filter: shotFilter,
+        strength: shotStrength,
+        exposure: shotExposure,
+      })
+    );
+  } finally {
+    state.isCapturingShot = false;
+  }
+}
+
 function runLiveDetectionStep() {
   if (!state.hasLiveCamera || state.activeView !== 'scan') return;
-  if (state.settings.isFrameLocked) {
-    renderLiveOverlay(state.stabilizer.currentQuad, 'locked');
+  if (state.settings.isFrameLocked && !state.settings.autoShutter) {
+    renderLiveOverlay(state.stabilizer.currentQuad, 'locked', null);
     return;
   }
   if (els.video.readyState < 2) return;
@@ -616,8 +687,30 @@ function runLiveDetectionStep() {
     isBookMode: state.settings.isBookMode,
     maxDim: 280,
   });
-  const res = state.stabilizer.update(detection);
-  renderLiveOverlay(res.quad, res.status);
+
+  const stabRes = state.settings.isFrameLocked
+    ? { quad: cloneQuad(state.stabilizer.currentQuad), status: 'locked', stableFrames: 99 }
+    : state.stabilizer.update(detection);
+
+  const fp = computeQuadPatchFingerprint(imgData, stabRes.quad);
+  state.lastFingerprint = fp;
+
+  let autoStep = null;
+  if (state.settings.autoShutter && !state.isCapturingShot) {
+    autoStep = state.autoShutter.update({
+      nowMs: performance.now(),
+      detection,
+      stabilizerResult: stabRes,
+      fingerprint: fp,
+      isFrameLocked: state.settings.isFrameLocked,
+    });
+  }
+
+  renderLiveOverlay(stabRes.quad, stabRes.status, autoStep);
+
+  if (autoStep?.state === 'fired') {
+    triggerLiveCapture({ isAuto: true });
+  }
 }
 
 function startDetectionLoop() {
@@ -762,8 +855,9 @@ function bindLiveCornerDrag() {
     state.settings.lockedQuad = ordered;
     saveSettings(state.settings);
     state.stabilizer.lock(ordered);
+    state.autoShutter.rearm();
     syncScanControlUI();
-    renderLiveOverlay(ordered, 'locked');
+    renderLiveOverlay(ordered, 'locked', null);
 
     if (state.hasLiveCamera && els.video.readyState >= 2) {
       const crop = getVisibleVideoCropRect();
@@ -802,6 +896,7 @@ function bindLiveCornerDrag() {
 
 function syncScanControlUI() {
   const s = state.settings;
+  els.btnAutoShutter.classList.toggle('active', s.autoShutter);
   els.btnLockFrame.classList.toggle('warn-active', s.isFrameLocked);
   els.btnShutter.classList.toggle('locked-ring', s.isFrameLocked);
   els.btnLockFrame.innerHTML = s.isFrameLocked
@@ -825,6 +920,19 @@ function syncScanControlUI() {
 }
 
 function bindScanEvents() {
+  els.btnAutoShutter.addEventListener('click', () => {
+    state.settings.autoShutter = !state.settings.autoShutter;
+    state.autoShutter.reset();
+    renderAutoCountdownUI(null);
+    saveSettings(state.settings);
+    syncScanControlUI();
+    showToast(
+      state.settings.autoShutter
+        ? '已開啟 3 秒自動拍：認準紙邊穩定即自動影'
+        : '已改為手動點擊快門拍攝'
+    );
+  });
+
   els.btnLockFrame.addEventListener('click', () => {
     state.settings.isFrameLocked = !state.settings.isFrameLocked;
     if (state.settings.isFrameLocked) {
@@ -929,33 +1037,12 @@ function bindScanEvents() {
   });
 
   // Shutter button (instant flash + background processing queue)
-  els.btnShutter.addEventListener('click', async () => {
+  els.btnShutter.addEventListener('click', () => {
     if (!state.hasLiveCamera) {
       els.inputNativeCam.click();
       return;
     }
-    els.shutterFlash.classList.add('on');
-    setTimeout(() => els.shutterFlash.classList.remove('on'), 120);
-
-    const shotQuad = cloneQuad(state.stabilizer.currentQuad);
-    const shotBookMode = state.settings.isBookMode;
-    const shotBookDir = state.settings.bookDirection;
-    const shotFilter = state.settings.filter;
-    const shotStrength = state.settings.strength;
-    const shotExposure = state.settings.exposure;
-
-    const blob = await captureVisibleVideoBlob(0.92);
-    if (!blob) return;
-
-    enqueueJob(() =>
-      processCapturedSourceBlob(blob, shotQuad, {
-        isBookMode: shotBookMode,
-        bookDirection: shotBookDir,
-        filter: shotFilter,
-        strength: shotStrength,
-        exposure: shotExposure,
-      })
-    );
+    triggerLiveCapture({ isAuto: false });
   });
 
   // Batch & Native file import

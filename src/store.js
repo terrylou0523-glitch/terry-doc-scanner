@@ -17,6 +17,7 @@ export const DEFAULT_SETTINGS = {
   isFrameLocked: false,
   lockedQuad: null,
   isBookMode: false,
+  autoShutter: true,
   bookDirection: 'ltr', // 'ltr' or 'rtl'
   pageMode: 'a4-fit',   // 'a4-fit' or 'native'
   padToEven: true,

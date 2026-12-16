@@ -190,7 +190,7 @@ export class QuadStabilizer {
       this.currentQuad[i].x += (incoming[i].x - this.currentQuad[i].x) * this.alpha;
       this.currentQuad[i].y += (incoming[i].y - this.currentQuad[i].y) * this.alpha;
     }
-    this.stableFrames = Math.max(1, this.stableFrames);
+    this.stableFrames = 1;
     return {
       quad: cloneQuad(this.currentQuad),
       status: 'tracking',
