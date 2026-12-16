@@ -55,9 +55,9 @@ export function fingerprintMad(fpA, fpB) {
 export class AutoShutterController {
   constructor(options = {}) {
     this.holdDurationMs = options.holdDurationMs ?? 3000;
-    this.minConfidenceScore = options.minConfidenceScore ?? 0.36;
-    this.maxSteadyDrift = options.maxSteadyDrift ?? 0.025;
-    this.maxFrameMotionMad = options.maxFrameMotionMad ?? 6.0;
+    this.minConfidenceScore = options.minConfidenceScore ?? 0.30;
+    this.maxSteadyDrift = options.maxSteadyDrift ?? 0.038;
+    this.maxFrameMotionMad = options.maxFrameMotionMad ?? 8.5;
     this.rearmSceneDiffMad = options.rearmSceneDiffMad ?? 9.5;
     this.rearmQuadShift = options.rearmQuadShift ?? 0.048;
 
@@ -164,8 +164,8 @@ export class AutoShutterController {
     const isQuadEligible = hasAccurateEdge && isSteadyStatus && isMotionCalm;
 
     if (!isQuadEligible) {
-      // Allow 1 transient missed detection frame during active countdown if image itself isn't moving
-      if (this.countdownStartMs !== null && isMotionCalm && this.graceMisses < 1 && stabStatus !== 'tracking') {
+      // Allow 2 transient missed detection frames (~300ms) during active countdown if image itself isn't moving
+      if (this.countdownStartMs !== null && isMotionCalm && this.graceMisses < 2 && stabStatus !== 'tracking') {
         this.graceMisses++;
       } else {
         this.countdownStartMs = null;

@@ -24,10 +24,10 @@ export function maxCornerDrift(quadA, quadB) {
 export class QuadStabilizer {
   constructor(options = {}) {
     this.isBookMode = Boolean(options.isBookMode);
-    this.deadzone = options.deadzone ?? 0.018;
+    this.deadzone = options.deadzone ?? 0.022;
     this.jumpThreshold = options.jumpThreshold ?? 0.08;
     this.candidateTolerance = options.candidateTolerance ?? 0.045;
-    this.confirmFrames = options.confirmFrames ?? 4;
+    this.confirmFrames = options.confirmFrames ?? 3;
     this.alpha = options.alpha ?? 0.28;
 
     this.currentQuad = defaultQuadForMode(this.isBookMode);
@@ -140,7 +140,7 @@ export class QuadStabilizer {
       this.stableFrames = Math.min(999, this.stableFrames + 1);
       return {
         quad: cloneQuad(this.currentQuad),
-        status: this.stableFrames >= 4 ? 'stable' : 'tracking',
+        status: this.stableFrames >= 3 ? 'stable' : 'tracking',
         stableFrames: this.stableFrames,
       };
     }
@@ -166,7 +166,7 @@ export class QuadStabilizer {
         // Reject unconfirmed jump; keep previous rock-steady quad
         return {
           quad: cloneQuad(this.currentQuad),
-          status: this.stableFrames >= 4 ? 'stable' : 'tracking',
+          status: this.stableFrames >= 3 ? 'stable' : 'tracking',
           stableFrames: this.stableFrames,
         };
       }
@@ -186,9 +186,19 @@ export class QuadStabilizer {
     // Stage 3: Smooth EMA glide for genuine gradual movement
     this.candidateQuad = null;
     this.candidateCount = 0;
+    const prevQuad = cloneQuad(this.currentQuad);
     for (let i = 0; i < 4; i++) {
       this.currentQuad[i].x += (incoming[i].x - this.currentQuad[i].x) * this.alpha;
       this.currentQuad[i].y += (incoming[i].y - this.currentQuad[i].y) * this.alpha;
+    }
+    const outStep = maxCornerDrift(prevQuad, this.currentQuad);
+    if (outStep < 0.012) {
+      this.stableFrames = Math.min(999, this.stableFrames + 1);
+      return {
+        quad: cloneQuad(this.currentQuad),
+        status: this.stableFrames >= 3 ? 'stable' : 'tracking',
+        stableFrames: this.stableFrames,
+      };
     }
     this.stableFrames = 1;
     return {

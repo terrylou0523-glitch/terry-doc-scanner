@@ -602,7 +602,7 @@ function renderLiveOverlay(quad, status, autoStep = null) {
     ? ` · 雙頁(${state.settings.bookDirection === 'rtl' ? '右→左' : '左→右'})`
     : '';
   let dotClass = 'status-dot';
-  let statusText = `用預設框（可鎖定或拖角）${bookSuffix}`;
+  let statusText = `未偵測到紙邊（請露出紙張四邊）${bookSuffix}`;
   if (state.settings.autoShutter && autoStep?.state === 'counting') {
     dotClass = 'status-dot counting';
     statusText = `已認準紙邊 · ${autoStep.remainingSec} 秒自動拍${bookSuffix}`;
@@ -617,7 +617,7 @@ function renderLiveOverlay(quad, status, autoStep = null) {
     statusText = `邊緣已穩定${bookSuffix}`;
   } else if (status === 'holding' || status === 'tracking') {
     dotClass = 'status-dot tracking';
-    statusText = `追蹤紙邊中${bookSuffix}`;
+    statusText = `已認到紙邊 · 請保持穩定${bookSuffix}`;
   }
   els.statusPill.innerHTML = `<span class="${dotClass}"></span><span>${statusText}</span>`;
 }
@@ -672,7 +672,7 @@ function runLiveDetectionStep() {
   if (!crop) return;
 
   if (!detectCanvas) detectCanvas = document.createElement('canvas');
-  const scale = Math.min(1, 280 / Math.max(crop.sw, crop.sh));
+  const scale = Math.min(1, 360 / Math.max(crop.sw, crop.sh));
   const dw = Math.max(48, Math.round(crop.sw * scale));
   const dh = Math.max(48, Math.round(crop.sh * scale));
   if (detectCanvas.width !== dw || detectCanvas.height !== dh) {
@@ -685,7 +685,7 @@ function runLiveDetectionStep() {
   const imgData = ctx.getImageData(0, 0, dw, dh);
   const detection = detectDocumentQuad(imgData, {
     isBookMode: state.settings.isBookMode,
-    maxDim: 280,
+    maxDim: 360,
   });
 
   const stabRes = state.settings.isFrameLocked

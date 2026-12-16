@@ -1,4 +1,4 @@
-const CACHE_NAME = 'terry-scanner-v5';
+const CACHE_NAME = 'terry-scanner-v6';
 const ASSETS = [
   './',
   './index.html',

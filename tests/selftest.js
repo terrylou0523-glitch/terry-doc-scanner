@@ -400,6 +400,143 @@ async function testAutoShutter3s() {
 }
 
 // -------------------------------------------------------------------------
+// Test 7: Tough Real-World Lighting & Desk Edge Detection Matrix
+// -------------------------------------------------------------------------
+async function testToughEdgeMatrix() {
+  const w = 600;
+  const h = 800;
+
+  const evalCase = (name, corners, drawFn, expectFallback = false) => {
+    const c = makeCanvas(w, h);
+    const ctx = c.getContext('2d');
+    drawFn(ctx);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const res = detectDocumentQuad(imgData, { isBookMode: false, maxDim: 360 });
+    if (expectFallback) {
+      assert(res.isFallback, `${name}: expected isFallback=true on empty desk, got quad=${JSON.stringify(res.quad)} score=${res.score}`);
+      return `${name}: rejected (fallback)`;
+    }
+    assert(!res.isFallback, `${name}: returned fallback unexpectedly`);
+    let maxErr = 0;
+    for (let i = 0; i < 4; i++) {
+      const err = Math.hypot(res.quad[i].x - corners[i].x, res.quad[i].y - corners[i].y);
+      if (err > maxErr) maxErr = err;
+    }
+    assert(maxErr < 0.05, `${name}: corner error ${maxErr.toFixed(4)} >= 0.05 (detected=${JSON.stringify(res.quad)})`);
+    return `${name}: err=${maxErr.toFixed(4)}`;
+  };
+
+  const tracePoly = (ctx, corners) => {
+    ctx.beginPath();
+    ctx.moveTo(corners[0].x * w, corners[0].y * h);
+    for (let i = 1; i < 4; i++) ctx.lineTo(corners[i].x * w, corners[i].y * h);
+    ctx.closePath();
+  };
+
+  const reports = [];
+
+  // Case A: White paper (#eef0f3) on light cream desk (#e4dfd5) with thin perimeter shadow (#bec2c9)
+  const cA = [
+    { x: 0.14, y: 0.11 },
+    { x: 0.86, y: 0.13 },
+    { x: 0.88, y: 0.89 },
+    { x: 0.12, y: 0.87 },
+  ];
+  reports.push(
+    evalCase('WhiteOnCream', cA, (ctx) => {
+      ctx.fillStyle = '#e4dfd5';
+      ctx.fillRect(0, 0, w, h);
+      tracePoly(ctx, cA);
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#bec2c9';
+      ctx.stroke();
+      ctx.fillStyle = '#eef0f3';
+      ctx.fill();
+      ctx.fillStyle = '#1e293b';
+      for (let r = 0; r < 8; r++) {
+        ctx.fillRect(w * 0.22, h * (0.24 + r * 0.07), w * 0.56, 5);
+      }
+    })
+  );
+
+  // Case B: Heavy diagonal shadow (#f0f2f5 top-left -> #888e96 bottom-right) on wood desk (#4a3728)
+  const cB = [
+    { x: 0.12, y: 0.10 },
+    { x: 0.87, y: 0.12 },
+    { x: 0.89, y: 0.88 },
+    { x: 0.10, y: 0.86 },
+  ];
+  reports.push(
+    evalCase('HeavyDiagShadow', cB, (ctx) => {
+      ctx.fillStyle = '#4a3728';
+      ctx.fillRect(0, 0, w, h);
+      tracePoly(ctx, cB);
+      const grad = ctx.createLinearGradient(0, 0, w, h);
+      grad.addColorStop(0, '#f0f2f5');
+      grad.addColorStop(0.55, '#c4cad1');
+      grad.addColorStop(1, '#888e96');
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(w * 0.24, h * 0.30, w * 0.50, 8);
+    })
+  );
+
+  // Case C: Close-up paper filling ~85% of frame (corners at 0.04..0.96)
+  const cC = [
+    { x: 0.04, y: 0.04 },
+    { x: 0.96, y: 0.05 },
+    { x: 0.95, y: 0.96 },
+    { x: 0.05, y: 0.95 },
+  ];
+  reports.push(
+    evalCase('CloseUp85Pct', cC, (ctx) => {
+      ctx.fillStyle = '#332922';
+      ctx.fillRect(0, 0, w, h);
+      tracePoly(ctx, cC);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(w * 0.16, h * 0.20, w * 0.68, h * 0.56);
+    })
+  );
+
+  // Case D: Dark navy book cover (#243b6b) on bright white desk (#eaedf0)
+  const cD = [
+    { x: 0.13, y: 0.12 },
+    { x: 0.86, y: 0.11 },
+    { x: 0.88, y: 0.87 },
+    { x: 0.12, y: 0.88 },
+  ];
+  reports.push(
+    evalCase('DarkCoverOnWhite', cD, (ctx) => {
+      ctx.fillStyle = '#eaedf0';
+      ctx.fillRect(0, 0, w, h);
+      tracePoly(ctx, cD);
+      ctx.fillStyle = '#243b6b';
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(w * 0.26, h * 0.28, w * 0.48, 22);
+    })
+  );
+
+  // Case E: Empty desk with wood grain lines and NO paper -> must return fallback
+  reports.push(
+    evalCase('EmptyWoodDesk', cA, (ctx) => {
+      ctx.fillStyle = '#5c4433';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#4e3829';
+      for (let y = 20; y < h; y += 36) {
+        ctx.fillRect(0, y, w, 4);
+      }
+    }, true)
+  );
+
+  return reports.join(' | ');
+}
+
+// -------------------------------------------------------------------------
 // Runner
 // -------------------------------------------------------------------------
 async function runAll() {
@@ -410,6 +547,7 @@ async function runAll() {
     ['4. Book Spread Gutter Detection & LTR/RTL Split', testBookGutterSplit],
     ['5. PDF-1.4 Writer + Even-Page Duplex Padding', testPdfWriterAndEvenPadding],
     ['6. Auto-Shutter 3s Countdown, Motion Reset & Page-Turn Re-Arm', testAutoShutter3s],
+    ['7. Tough Real-World Lighting & Desk Edge Matrix', testToughEdgeMatrix],
   ];
 
   const resultsEl = document.getElementById('results');
