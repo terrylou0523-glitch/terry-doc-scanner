@@ -4,7 +4,12 @@ import { warpPerspectiveToImageData } from '../src/cv-warp.js';
 import { enhanceImageData } from '../src/cv-enhance.js';
 import { detectBookGutter, splitBookImageData } from '../src/cv-book.js';
 import { buildPdfFromJpegPages } from '../src/pdf-writer.js';
-import { AutoShutterController, computeQuadPatchFingerprint } from '../src/auto-shutter.js';
+import {
+  AutoShutterController,
+  computeFrameGridFingerprint,
+  computeQuadPatchFingerprint,
+  fingerprintMad,
+} from '../src/auto-shutter.js';
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -537,6 +542,151 @@ async function testToughEdgeMatrix() {
 }
 
 // -------------------------------------------------------------------------
+// Test 8: Handheld Dense-Text Video Stream Stability & 3s Auto-Shutter
+// -------------------------------------------------------------------------
+async function testHandheldDenseTextStream() {
+  const mw = 600;
+  const mh = 800;
+  const master = makeCanvas(mw, mh);
+  const mctx = master.getContext('2d');
+
+  // Light cream/wood desk (#cfc6b8)
+  mctx.fillStyle = '#cfc6b8';
+  mctx.fillRect(0, 0, mw, mh);
+
+  // Outer paper polygon with subtle perimeter rim
+  const corners = [
+    { x: 0.13, y: 0.10 },
+    { x: 0.87, y: 0.11 },
+    { x: 0.88, y: 0.90 },
+    { x: 0.12, y: 0.89 },
+  ];
+  mctx.beginPath();
+  mctx.moveTo(corners[0].x * mw, corners[0].y * mh);
+  for (let i = 1; i < 4; i++) mctx.lineTo(corners[i].x * mw, corners[i].y * mh);
+  mctx.closePath();
+  mctx.lineWidth = 4;
+  mctx.strokeStyle = '#aba396';
+  mctx.stroke();
+  mctx.fillStyle = '#f2f4f8';
+  mctx.fill();
+
+  // Dense 32-line exam text + bold black inner question box
+  mctx.fillStyle = '#0f172a';
+  for (let row = 0; row < 32; row++) {
+    const y = mh * (0.145 + row * 0.022);
+    const barW = mw * (0.46 + ((row * 17) % 18) * 0.01);
+    mctx.fillRect(mw * 0.18, y, barW, 4);
+  }
+  mctx.strokeStyle = '#090d16';
+  mctx.lineWidth = 4;
+  mctx.strokeRect(mw * 0.22, mh * 0.26, mw * 0.56, mh * 0.44);
+
+  const fw = 360;
+  const fh = 480;
+  const frameCanvas = makeCanvas(fw, fh);
+  const fctx = frameCanvas.getContext('2d', { willReadFrequently: true });
+
+  const stab = new QuadStabilizer({ isBookMode: false });
+  const auto = new AutoShutterController({ holdDurationMs: 3000 });
+
+  let latchedPrevQuad = null;
+  let postLatchJitter = 0;
+  let firedCount = 0;
+  let firedAtMs = -1;
+  let finalStateAfterFire = '';
+  let maxOuterErr = 0;
+  let validDetCount = 0;
+  let stableCount = 0;
+  let countingCount = 0;
+  let prevFp = null;
+  let maxCalmMad = 0;
+
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed & 0xff) / 255;
+  };
+
+  for (let f = 0; f < 35; f++) {
+    const nowMs = f * 120;
+    if (f === 12 || f === 20) {
+      // Transient blank/glare autofocus blip frame
+      fctx.fillStyle = '#e2e6ec';
+      fctx.fillRect(0, 0, fw, fh);
+    } else {
+      const dx = Math.sin(f * 1.9) * 2.4;
+      const dy = Math.cos(f * 2.3) * 2.4;
+      fctx.fillStyle = '#cfc6b8';
+      fctx.fillRect(0, 0, fw, fh);
+      fctx.drawImage(master, dx, dy, fw, fh);
+    }
+
+    const imgData = fctx.getImageData(0, 0, fw, fh);
+    // Deterministic sensor noise +-5 RGB
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const n = ((nextRand() - 0.5) * 10) | 0;
+      d[i] = Math.max(0, Math.min(255, d[i] + n));
+      d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + n));
+      d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + n));
+    }
+
+    const det = detectDocumentQuad(imgData, {
+      isBookMode: false,
+      maxDim: 360,
+      prevQuad: stab.hasDetection ? stab.currentQuad : null,
+    });
+    if (!det.isFallback) validDetCount++;
+    const stabRes = stab.update(det);
+    if (stabRes.status === 'stable') stableCount++;
+    const fp = computeFrameGridFingerprint(imgData);
+    if (prevFp && f !== 12 && f !== 13 && f !== 20 && f !== 21) {
+      const mad = fingerprintMad(fp, prevFp);
+      if (mad > maxCalmMad) maxCalmMad = mad;
+    }
+    prevFp = fp;
+    const autoStep = auto.update({
+      nowMs,
+      detection: det,
+      stabilizerResult: stabRes,
+      fingerprint: fp,
+      isFrameLocked: false,
+    });
+    if (autoStep.state === 'counting') countingCount++;
+
+    if (f >= 3) {
+      if (latchedPrevQuad) {
+        const j = maxCornerDrift(stabRes.quad, latchedPrevQuad);
+        if (j > postLatchJitter) postLatchJitter = j;
+      }
+      latchedPrevQuad = stabRes.quad.map((p) => ({ x: p.x, y: p.y }));
+    }
+
+    if (autoStep.state === 'fired') {
+      firedCount++;
+      firedAtMs = nowMs;
+      for (let i = 0; i < 4; i++) {
+        const err = Math.hypot(stabRes.quad[i].x - corners[i].x, stabRes.quad[i].y - corners[i].y);
+        if (err > maxOuterErr) maxOuterErr = err;
+      }
+    } else if (firedCount > 0) {
+      finalStateAfterFire = autoStep.state;
+    }
+  }
+
+  assert(
+    firedCount === 1,
+    `Expected 1 auto-shutter fire, got ${firedCount} (firedAtMs=${firedAtMs}, validDet=${validDetCount}/35, stable=${stableCount}, counting=${countingCount}, maxCalmMad=${maxCalmMad.toFixed(2)})`
+  );
+  assert(maxOuterErr < 0.04, `Outer worksheet corner error too high: ${maxOuterErr.toFixed(4)}`);
+  assert(postLatchJitter === 0, `Expected 0.0000 post-latch jitter, got ${postLatchJitter.toFixed(5)}`);
+  assert(finalStateAfterFire === 'waiting-flip', `Expected waiting-flip after fire, got ${finalStateAfterFire}`);
+
+  return `35 noisy handheld dense-text frames (2 glare blips): postLatchJitter=0.0000, outerErr=${maxOuterErr.toFixed(4)}, fired once at ${firedAtMs}ms -> waiting-flip.`;
+}
+
+// -------------------------------------------------------------------------
 // Runner
 // -------------------------------------------------------------------------
 async function runAll() {
@@ -548,6 +698,7 @@ async function runAll() {
     ['5. PDF-1.4 Writer + Even-Page Duplex Padding', testPdfWriterAndEvenPadding],
     ['6. Auto-Shutter 3s Countdown, Motion Reset & Page-Turn Re-Arm', testAutoShutter3s],
     ['7. Tough Real-World Lighting & Desk Edge Matrix', testToughEdgeMatrix],
+    ['8. Handheld Dense-Text Video Stream Stability & 3s Auto-Shutter', testHandheldDenseTextStream],
   ];
 
   const resultsEl = document.getElementById('results');

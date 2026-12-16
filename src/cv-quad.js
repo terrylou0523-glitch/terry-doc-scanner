@@ -240,9 +240,15 @@ function computeColorSobel(R, G, B, L, w, h) {
   const gxArr = new Float32Array(n);
   const gyArr = new Float32Array(n);
   const hist = new Int32Array(256);
+  let borderCount = 0;
+  const bx0 = Math.floor(w * 0.14);
+  const bx1 = Math.ceil(w * 0.86);
+  const by0 = Math.floor(h * 0.14);
+  const by1 = Math.ceil(h * 0.86);
 
   for (let y = 1; y < h - 1; y++) {
     const row = y * w;
+    const isRowBorder = y < by0 || y > by1;
     for (let x = 1; x < w - 1; x++) {
       const idx = row + x;
       const [lx, ly] = sobelAt(L, idx, w);
@@ -277,22 +283,43 @@ function computeColorSobel(R, G, B, L, w, h) {
       mag[idx] = bestM;
       gxArr[idx] = bestGx;
       gyArr[idx] = bestGy;
-      hist[Math.min(255, Math.round(bestM))]++;
+      if (isRowBorder || x < bx0 || x > bx1) {
+        hist[Math.min(255, Math.round(bestM))]++;
+        borderCount++;
+      }
     }
   }
 
   let cum = 0;
-  let p75 = 10;
-  const target = (w - 2) * (h - 2) * 0.75;
+  let borderP70 = 8;
+  const target = borderCount * 0.70;
   for (let i = 0; i < 256; i++) {
     cum += hist[i];
     if (cum >= target) {
-      p75 = i;
+      borderP70 = i;
       break;
     }
   }
-  const gradFloor = Math.max(8, p75 * 0.8);
+  const gradFloor = Math.min(14, Math.max(6.5, borderP70 * 0.85));
   return { mag, gxArr, gyArr, gradFloor };
+}
+
+function isSymmetricInkStroke(R, G, B, L, w, h, x, y, nx, ny) {
+  if (x < 0 || x >= w || y < 0 || y >= h) return false;
+  const ix = Math.round(x + nx * 5);
+  const iy = Math.round(y + ny * 5);
+  const ox = Math.round(x - nx * 5);
+  const oy = Math.round(y - ny * 5);
+  if (ix < 0 || ix >= w || iy < 0 || iy >= h || ox < 0 || ox >= w || oy < 0 || oy >= h) {
+    return false;
+  }
+  const cLum = L[y * w + x];
+  const iIdx = iy * w + ix;
+  const oIdx = oy * w + ox;
+  const minSideLum = Math.min(L[iIdx], L[oIdx]);
+  if (cLum >= minSideLum - 32) return false;
+  const sideColorDiff = Math.hypot(R[iIdx] - R[oIdx], G[iIdx] - G[oIdx], B[iIdx] - B[oIdx]);
+  return sideColorDiff < 15;
 }
 
 // =========================================================================
@@ -672,7 +699,8 @@ function fitDominantLinesRansac(pts, isHorizontal, maxLines = 2) {
   return results;
 }
 
-function collectRayPeaks(rayVals, rayCoords, rayIdx, floor) {
+function collectRayPeaks(img, rayVals, rayCoords, rayIdx, floor, nx, ny) {
+  const { R, G, B, L, w, h } = img;
   const len = rayVals.length;
   const peaks = [];
   for (let i = 2; i < len - 2; i++) {
@@ -684,23 +712,31 @@ function collectRayPeaks(rayVals, rayCoords, rayIdx, floor) {
       v >= rayVals[i - 2] &&
       v >= rayVals[i + 2]
     ) {
+      const pt = rayCoords[i];
+      if (isSymmetricInkStroke(R, G, B, L, w, h, pt.x, pt.y, nx, ny)) {
+        continue;
+      }
       const inwardFrac = i / Math.max(1, len - 1);
       peaks.push({
-        x: rayCoords[i].x,
-        y: rayCoords[i].y,
+        x: pt.x,
+        y: pt.y,
         rayIdx,
         inwardFrac,
         weight: v * (1 + 0.35 * (1 - inwardFrac)),
       });
     }
   }
-  peaks.sort((a, b) => b.weight - a.weight);
-  return peaks.slice(0, 2);
+  if (peaks.length <= 2) return peaks;
+  // Always keep the outermost valid peak (closest to frame edge) plus the strongest peak
+  const outermost = peaks[0];
+  const byWeight = peaks.slice().sort((a, b) => b.weight - a.weight);
+  const strongest = byWeight[0] !== outermost ? byWeight[0] : byWeight[1];
+  return [outermost, strongest];
 }
 
-function candidatesFromInwardRays(sobel, w, h) {
+function candidatesFromInwardRays(img, sobel, w, h) {
   const { mag, gxArr, gyArr, gradFloor } = sobel;
-  const floor = Math.max(8, gradFloor * 0.85);
+  const floor = Math.max(6.5, gradFloor * 0.85);
   const numRays = 28;
 
   const leftPts = [];
@@ -723,7 +759,7 @@ function candidatesFromInwardRays(sobel, w, h) {
         vals.push(gDir);
         coords.push({ x, y: ty });
       }
-      leftPts.push(...collectRayPeaks(vals, coords, r, floor));
+      leftPts.push(...collectRayPeaks(img, vals, coords, r, floor, 1, 0));
     }
     // Right -> Left
     {
@@ -735,7 +771,7 @@ function candidatesFromInwardRays(sobel, w, h) {
         vals.push(gDir);
         coords.push({ x, y: ty });
       }
-      rightPts.push(...collectRayPeaks(vals, coords, r, floor));
+      rightPts.push(...collectRayPeaks(img, vals, coords, r, floor, -1, 0));
     }
 
     const tx = Math.round(w * (0.10 + (r / (numRays - 1)) * 0.80));
@@ -749,7 +785,7 @@ function candidatesFromInwardRays(sobel, w, h) {
         vals.push(gDir);
         coords.push({ x: tx, y });
       }
-      topPts.push(...collectRayPeaks(vals, coords, r, floor));
+      topPts.push(...collectRayPeaks(img, vals, coords, r, floor, 0, 1));
     }
     // Bottom -> Top
     {
@@ -761,7 +797,7 @@ function candidatesFromInwardRays(sobel, w, h) {
         vals.push(gDir);
         coords.push({ x: tx, y });
       }
-      bottomPts.push(...collectRayPeaks(vals, coords, r, floor));
+      bottomPts.push(...collectRayPeaks(img, vals, coords, r, floor, 0, -1));
     }
   }
 
@@ -1009,12 +1045,21 @@ function candidatesFromLuminance(L, w, h, closeRadius) {
 // Unified Physical Edge-Alignment Scorer
 // =========================================================================
 
-function scoreQuadCandidate(quad, img, sobel) {
+function quadDriftDiag(a, b) {
+  let maxD = 0;
+  for (let i = 0; i < 4; i++) {
+    const d = Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y) / Math.SQRT2;
+    if (d > maxD) maxD = d;
+  }
+  return maxD;
+}
+
+function scoreQuadCandidate(quad, img, sobel, prevQuad = null) {
   if (!isValidQuad(quad, 0.10, 0.965)) return -1;
 
-  const { R, G, B, w, h } = img;
+  const { R, G, B, L, w, h } = img;
   const { gxArr, gyArr, gradFloor } = sobel;
-  const alignThresh = Math.max(7.5, gradFloor * 0.72);
+  const alignThresh = Math.max(6.5, gradFloor * 0.72);
 
   const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25 * (w - 1);
   const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25 * (h - 1);
@@ -1049,13 +1094,15 @@ function scoreQuadCandidate(quad, img, sobel) {
       const by = p1.y + ey * t;
 
       let maxAligned = 0;
-      for (let k = -2; k <= 2; k++) {
-        const sx = Math.round(bx + nx * k);
-        const sy = Math.round(by + ny * k);
-        if (sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1) {
-          const idx = sy * w + sx;
-          const aligned = Math.abs(gxArr[idx] * nx + gyArr[idx] * ny);
-          if (aligned > maxAligned) maxAligned = aligned;
+      if (!isSymmetricInkStroke(R, G, B, L, w, h, Math.round(bx), Math.round(by), nx, ny)) {
+        for (let k = -2; k <= 2; k++) {
+          const sx = Math.round(bx + nx * k);
+          const sy = Math.round(by + ny * k);
+          if (sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1) {
+            const idx = sy * w + sx;
+            const aligned = Math.abs(gxArr[idx] * nx + gyArr[idx] * ny);
+            if (aligned > maxAligned) maxAligned = aligned;
+          }
         }
       }
       if (maxAligned >= alignThresh) sideHits++;
@@ -1078,38 +1125,46 @@ function scoreQuadCandidate(quad, img, sobel) {
   let strongSides = 0;
   let meanSupport = 0;
   for (const sup of sideSupports) {
-    if (sup < 0.16) return -1;
-    if (sup >= 0.33) strongSides++;
+    if (sup < 0.06) return -1;
+    if (sup >= 0.32) strongSides++;
     meanSupport += sup;
   }
   meanSupport /= 4;
 
-  if (strongSides < 3 || meanSupport < 0.45) return -1;
+  if (strongSides < 3 || meanSupport < 0.42) return -1;
 
   const meanAligned = alignedSum / Math.max(1, totalSamples);
   const meanRgbDiff = rgbDiffSum / Math.max(1, totalSamples);
   if (meanAligned < 8.5 && meanRgbDiff < 8.0) return -1;
 
   const area = quadArea(quad);
-  const score = Math.min(
+  let score = Math.min(
     1,
     meanSupport * 0.48 +
       Math.min(1, meanAligned / 34) * 0.26 +
       Math.min(1, meanRgbDiff / 32) * 0.14 +
       Math.min(1, area / 0.48) * 0.12
   );
+
+  if (prevQuad && score > 0) {
+    const prevDrift = quadDriftDiag(quad, prevQuad);
+    if (prevDrift < 0.075) {
+      score = Math.min(1, score + 0.085 * (1 - prevDrift / 0.075));
+    }
+  }
   return score;
 }
 
 /**
  * Detects the outer document boundary in normalized [0..1] coordinates.
  * @param {ImageData} imageData
- * @param {{ isBookMode?: boolean, maxDim?: number }} options
+ * @param {{ isBookMode?: boolean, maxDim?: number, prevQuad?: Array<{x:number,y:number}>|null }} options
  * @returns {{ quad: Array<{x:number,y:number}>, score: number, isFallback: boolean }}
  */
 export function detectDocumentQuad(imageData, options = {}) {
   const isBookMode = Boolean(options.isBookMode);
   const maxDim = options.maxDim || 360;
+  const prevQuad = options.prevQuad || null;
 
   const img = downsampleRGBL(imageData, maxDim);
   const { R, G, B, L, w, h } = img;
@@ -1117,7 +1172,7 @@ export function detectDocumentQuad(imageData, options = {}) {
   const closeRadius = Math.max(4, Math.round(Math.min(w, h) * 0.025));
 
   const candidates = [
-    ...candidatesFromInwardRays(sobel, w, h),
+    ...candidatesFromInwardRays(img, sobel, w, h),
     ...candidatesFromCenterColor(R, G, B, L, w, h, closeRadius),
     ...candidatesFromLuminance(L, w, h, closeRadius),
   ];
@@ -1125,14 +1180,14 @@ export function detectDocumentQuad(imageData, options = {}) {
   let bestQuad = null;
   let bestScore = -1;
   for (const q of candidates) {
-    const s = scoreQuadCandidate(q, img, sobel);
+    const s = scoreQuadCandidate(q, img, sobel, prevQuad);
     if (s > bestScore) {
       bestScore = s;
       bestQuad = q;
     }
   }
 
-  if (!bestQuad || bestScore < 0.30) {
+  if (!bestQuad || bestScore < 0.28) {
     return { quad: defaultQuadForMode(isBookMode), score: 0, isFallback: true };
   }
 

@@ -14,7 +14,7 @@ import {
   presetQuad,
 } from './cv-quad.js';
 import { QuadStabilizer } from './stabilizer.js';
-import { AutoShutterController, computeQuadPatchFingerprint } from './auto-shutter.js';
+import { AutoShutterController, computeFrameGridFingerprint } from './auto-shutter.js';
 import { rotateImageData90, warpPerspectiveToImageData } from './cv-warp.js';
 import { enhanceImageData } from './cv-enhance.js';
 import { detectBookGutter, splitBookImageData } from './cv-book.js';
@@ -686,13 +686,14 @@ function runLiveDetectionStep() {
   const detection = detectDocumentQuad(imgData, {
     isBookMode: state.settings.isBookMode,
     maxDim: 360,
+    prevQuad: state.stabilizer.hasDetection ? state.stabilizer.currentQuad : null,
   });
 
   const stabRes = state.settings.isFrameLocked
     ? { quad: cloneQuad(state.stabilizer.currentQuad), status: 'locked', stableFrames: 99 }
     : state.stabilizer.update(detection);
 
-  const fp = computeQuadPatchFingerprint(imgData, stabRes.quad);
+  const fp = computeFrameGridFingerprint(imgData);
   state.lastFingerprint = fp;
 
   let autoStep = null;
@@ -715,7 +716,7 @@ function runLiveDetectionStep() {
 
 function startDetectionLoop() {
   stopDetectionLoop();
-  state.detectTimer = setInterval(runLiveDetectionStep, 160);
+  state.detectTimer = setInterval(runLiveDetectionStep, 120);
 }
 
 function stopDetectionLoop() {

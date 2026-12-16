@@ -25,13 +25,15 @@ export class QuadStabilizer {
   constructor(options = {}) {
     this.isBookMode = Boolean(options.isBookMode);
     this.deadzone = options.deadzone ?? 0.022;
+    this.latchDeadzone = options.latchDeadzone ?? 0.046;
     this.jumpThreshold = options.jumpThreshold ?? 0.08;
-    this.candidateTolerance = options.candidateTolerance ?? 0.045;
+    this.candidateTolerance = options.candidateTolerance ?? 0.048;
     this.confirmFrames = options.confirmFrames ?? 3;
-    this.alpha = options.alpha ?? 0.28;
+    this.alpha = options.alpha ?? 0.34;
 
     this.currentQuad = defaultQuadForMode(this.isBookMode);
     this.locked = false;
+    this.latched = false;
     this.hasDetection = false;
     this.candidateQuad = null;
     this.candidateCount = 0;
@@ -57,6 +59,7 @@ export class QuadStabilizer {
 
   unlock() {
     this.locked = false;
+    this.latched = false;
     this.candidateQuad = null;
     this.candidateCount = 0;
     this.stableFrames = 0;
@@ -72,6 +75,7 @@ export class QuadStabilizer {
   reset(isBookMode = this.isBookMode) {
     this.isBookMode = Boolean(isBookMode);
     this.currentQuad = defaultQuadForMode(this.isBookMode);
+    this.latched = false;
     this.hasDetection = false;
     this.candidateQuad = null;
     this.candidateCount = 0;
@@ -98,12 +102,20 @@ export class QuadStabilizer {
       this.candidateCount = 0;
       // Hold previous stable quad across brief misses (< 8 frames) so the box doesn't flicker!
       if (this.hasDetection && this.missedFrames < 8) {
+        if (this.latched && this.missedFrames <= 3) {
+          return {
+            quad: cloneQuad(this.currentQuad),
+            status: 'stable',
+            stableFrames: this.stableFrames,
+          };
+        }
         return {
           quad: cloneQuad(this.currentQuad),
           status: 'holding',
           stableFrames: this.stableFrames,
         };
       }
+      this.latched = false;
       this.hasDetection = false;
       this.stableFrames = 0;
       this.currentQuad = defaultQuadForMode(this.isBookMode);
@@ -120,6 +132,7 @@ export class QuadStabilizer {
     // First valid frame initializes immediately
     if (!this.hasDetection) {
       this.currentQuad = cloneQuad(incoming);
+      this.latched = false;
       this.hasDetection = true;
       this.stableFrames = 1;
       this.candidateQuad = null;
@@ -132,27 +145,28 @@ export class QuadStabilizer {
     }
 
     const drift = maxCornerDrift(this.currentQuad, incoming);
+    const activeDeadzone = this.latched ? this.latchDeadzone : this.deadzone;
 
-    // Stage 1: Hysteresis deadzone (completely freeze micro-jitter)
-    if (drift < this.deadzone) {
+    // Stage 1: Hysteresis deadzone (completely freeze micro-jitter; expands via magnetic latch)
+    if (drift < activeDeadzone) {
       this.candidateQuad = null;
       this.candidateCount = 0;
       this.stableFrames = Math.min(999, this.stableFrames + 1);
+      if (this.stableFrames >= 2) this.latched = true;
       return {
         quad: cloneQuad(this.currentQuad),
-        status: this.stableFrames >= 3 ? 'stable' : 'tracking',
+        status: this.stableFrames >= 2 ? 'stable' : 'tracking',
         stableFrames: this.stableFrames,
       };
     }
 
-    // Stage 2: Persistence gate against sudden wild jumps
-    if (drift > this.jumpThreshold) {
+    // Stage 2: Persistence gate against jumps (protects magnetic latch against 1-2 frame wobbles)
+    if ((this.latched && drift >= activeDeadzone) || drift > this.jumpThreshold) {
       if (
         this.candidateQuad &&
         maxCornerDrift(this.candidateQuad, incoming) <= this.candidateTolerance
       ) {
         this.candidateCount++;
-        // Average candidate toward latest consistent observation
         for (let i = 0; i < 4; i++) {
           this.candidateQuad[i].x = this.candidateQuad[i].x * 0.5 + incoming[i].x * 0.5;
           this.candidateQuad[i].y = this.candidateQuad[i].y * 0.5 + incoming[i].y * 0.5;
@@ -163,18 +177,18 @@ export class QuadStabilizer {
       }
 
       if (this.candidateCount < this.confirmFrames) {
-        // Reject unconfirmed jump; keep previous rock-steady quad
         return {
           quad: cloneQuad(this.currentQuad),
-          status: this.stableFrames >= 3 ? 'stable' : 'tracking',
+          status: this.latched || this.stableFrames >= 2 ? 'stable' : 'tracking',
           stableFrames: this.stableFrames,
         };
       }
 
-      // Jump remained consistent across confirmFrames: accept it smoothly
+      // Consistent shift confirmed across confirmFrames: move cleanly & re-latch
       this.currentQuad = cloneQuad(this.candidateQuad);
       this.candidateQuad = null;
       this.candidateCount = 0;
+      this.latched = false;
       this.stableFrames = 1;
       return {
         quad: cloneQuad(this.currentQuad),
@@ -183,7 +197,7 @@ export class QuadStabilizer {
       };
     }
 
-    // Stage 3: Smooth EMA glide for genuine gradual movement
+    // Stage 3: Smooth EMA glide when unlatched in gradual transition zone
     this.candidateQuad = null;
     this.candidateCount = 0;
     const prevQuad = cloneQuad(this.currentQuad);
@@ -192,11 +206,12 @@ export class QuadStabilizer {
       this.currentQuad[i].y += (incoming[i].y - this.currentQuad[i].y) * this.alpha;
     }
     const outStep = maxCornerDrift(prevQuad, this.currentQuad);
-    if (outStep < 0.012) {
+    if (outStep < 0.014) {
       this.stableFrames = Math.min(999, this.stableFrames + 1);
+      if (this.stableFrames >= 2) this.latched = true;
       return {
         quad: cloneQuad(this.currentQuad),
-        status: this.stableFrames >= 3 ? 'stable' : 'tracking',
+        status: this.stableFrames >= 2 ? 'stable' : 'tracking',
         stableFrames: this.stableFrames,
       };
     }
