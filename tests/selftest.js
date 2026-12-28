@@ -689,6 +689,66 @@ async function testHandheldDenseTextStream() {
 // -------------------------------------------------------------------------
 // Runner
 // -------------------------------------------------------------------------
+// Keep the actual review markup and stylesheet but do not run the camera app.
+async function testReviewToolbar() {
+  const response = await fetch('../index.html');
+  assert(response.ok, 'Cannot load the review page');
+  const template = new DOMParser().parseFromString(await response.text(), 'text/html');
+  const review = template.getElementById('view-review');
+  const css = template.querySelector('link[rel="stylesheet"]');
+  assert(review && css, 'Review page or stylesheet missing');
+  review.classList.remove('hidden');
+  const grid = review.querySelector('#pages-grid');
+  for (let i = 0; i < 10; i++) {
+    const card = template.createElement('div');
+    card.className = 'page-card';
+    card.innerHTML = '<div class="page-thumb-box"></div><div class="page-card-actions"><button class="icon-btn"></button></div>';
+    grid.appendChild(card);
+  }
+
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-same-origin');
+  frame.style.cssText = 'position:fixed; left:-2000px; top:0; border:0; visibility:hidden';
+  frame.srcdoc = '<!doctype html><html lang="zh-HK"><body><div class="app-shell"></div></body></html>';
+  try {
+    await new Promise(resolve => {
+      frame.onload = resolve;
+      document.body.appendChild(frame);
+    });
+    const doc = frame.contentDocument;
+    doc.querySelector('.app-shell').appendChild(doc.importNode(review, true));
+    const link = doc.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = new URL(css.getAttribute('href'), response.url).href;
+    await new Promise((resolve, reject) => {
+      link.onload = resolve;
+      link.onerror = () => reject(new Error('Cannot load app stylesheet'));
+      doc.head.appendChild(link);
+    });
+    const results = [];
+    for (const [w, h] of [[375, 667], [390, 844], [430, 932]]) {
+      frame.style.width = w + 'px';
+      frame.style.height = h + 'px';
+      frame.getBoundingClientRect();
+      const scroller = doc.querySelector('.scroll-body');
+      const bar = doc.querySelector('.batch-bar');
+      const buttons = bar.querySelectorAll('button');
+      assert(scroller.scrollHeight > scroller.clientHeight, 'Expected a long page grid');
+      assert(buttons.length === 4, 'Missing review controls');
+      const bounds = bar.getBoundingClientRect();
+      for (const button of buttons) {
+        const rect = button.getBoundingClientRect();
+        assert(rect.height >= 32 && rect.top >= bounds.top && rect.bottom <= bounds.bottom,
+          w + 'px: clipped ' + button.id + ', toolbar height = ' + bounds.height);
+      }
+      results.push(w + '×' + h + ' toolbar height ' + bounds.height + 'px');
+    }
+    return results.join(' · ');
+  } finally {
+    frame.remove();
+  }
+}
+
 async function runAll() {
   const tests = [
     ['1. Stabilizer Anti-Jitter & Anti-Jump', testStabilizer],
@@ -700,6 +760,11 @@ async function runAll() {
     ['7. Tough Real-World Lighting & Desk Edge Matrix', testToughEdgeMatrix],
     ['8. Handheld Dense-Text Video Stream Stability & 3s Auto-Shutter', testHandheldDenseTextStream],
   ];
+
+  // Node's Canvas adapter does not implement browser layout.
+  if (typeof HTMLIFrameElement !== 'undefined') {
+    tests.push(['9. Review Toolbar at Three Mobile Viewports', testReviewToolbar]);
+  }
 
   const resultsEl = document.getElementById('results');
   const summaryEl = document.getElementById('summary');
