@@ -594,7 +594,12 @@ input {
   transition: transform 0.1s ease, opacity 0.15s ease;
 }
 
-.btn-block:active {
+.btn-block:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+.btn-block:active:not(:disabled) {
   transform: scale(0.98);
 }
 

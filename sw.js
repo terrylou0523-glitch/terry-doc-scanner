@@ -1,4 +1,4 @@
-const CACHE_NAME = 'terry-scanner-v7';
+const CACHE_NAME = 'terry-scanner-v8';
 const ASSETS = [
   './',
   './index.html',
@@ -31,7 +31,11 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+        Promise.all(
+          keys
+            .filter((key) => key.startsWith('terry-scanner-') && key !== CACHE_NAME)
+            .map((key) => caches.delete(key))
+        )
       )
       .then(() => self.clients.claim())
   );
