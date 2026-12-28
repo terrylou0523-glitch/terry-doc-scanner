@@ -1,5 +1,4 @@
 // Node 22.12+ and @napi-rs/canvas@0.1.100. See ci.yml for an isolated install.
-// Run with STRICT_BATCH=1 to turn the known early-export failure into a hard error.
 // This exercises production JS with a small DOM and storage adapter. Real camera,
 // browser persistence and the iOS share sheet still need device-level testing.
 const assert = require('node:assert/strict');
@@ -13,6 +12,7 @@ const markup = ['../index.html', 'selftest.html']
   .map(file => readFileSync(join(__dirname, file), 'utf8')).join('\n');
 const nodes = new Map();
 let download;
+let downloads = 0;
 class Element extends EventTarget {
   constructor(id) {
     super();
@@ -33,7 +33,10 @@ class Element extends EventTarget {
   get textContent() { return this.text; }
   click() {
     if (this.disabled) return;
-    if (this.download) download = resolveObjectURL(this.href);
+    if (this.download) {
+      downloads++;
+      download = resolveObjectURL(this.href);
+    }
     this.dispatchEvent(new Event('click'));
   }
   appendChild(child) {
@@ -89,7 +92,16 @@ async function until(check, label) {
   }
 }
 
-async function readDownload() {
+function assertBlocked() {
+  assert.equal(el('btn-share-ios').disabled, true, 'Share allowed before PDF ready');
+  assert.equal(el('btn-download-pdf').disabled, true, 'Download allowed before PDF ready');
+  const before = downloads;
+  el('btn-download-pdf').click();
+  el('btn-share-ios').click();
+  assert.equal(downloads, before);
+}
+
+async function readDownload(pagesExpected, imagesExpected) {
   await until(() => el('pdf-ready-box').innerHTML?.includes('ready-dot'), 'PDF ready');
   download = undefined;
   el('btn-download-pdf').click();
@@ -99,7 +111,20 @@ async function readDownload() {
   const pages = Number(data.match(/\/Type \/Pages \/Count (\d+)/)?.[1]);
   assert.equal(pages, (data.match(/\/Type \/Page\b/g) || []).length);
   const images = (data.match(/\/Subtype \/Image\b/g) || []).length;
-  return { pages, images };
+  assert.deepEqual({ pages, images }, { pages: pagesExpected, images: imagesExpected });
+  return data;
+}
+
+// A missing image replaced with a duplicate could still pass a page count check.
+async function checkOrder(data) {
+  let next = 0;
+  for (const page of saved.values()) {
+    if (page.isBlank) continue;
+    const bytes = Buffer.from(await page.processedBlob.arrayBuffer()).toString('latin1');
+    const pos = data.indexOf(bytes, next);
+    assert.ok(pos >= next, 'Scan missing or out of order in PDF');
+    next = pos + bytes.length;
+  }
 }
 
 async function batchTest() {
@@ -130,26 +155,117 @@ async function batchTest() {
   assert.equal(el('scan-count').textContent, '1');
   el('btn-go-review').click();
   el('btn-go-export').click();
+  assertBlocked();
   resume();
   await until(() => el('queue-pill').classList.contains('hidden'), 'end of import');
   assert.equal(saved.size, 10);
   assert.equal(el('scan-count').textContent, '10');
-  const early = await readDownload();
+  const early = await readDownload(10, 10);
+  el('btn-download-pdf').click();
+  assert.equal(downloads, 1, 'Repeated tap downloaded a second copy');
+  await checkOrder(early);
+  console.log('PASS: early entry waited for 10 ordered scans and ignored a duplicate tap.');
 
   el('btn-back-review').click();
+  assertBlocked();
   el('btn-go-export').click();
-  const complete = await readDownload();
-  const expected = { pages: 10, images: 10 };
-  assert.deepEqual(complete, expected, 'Reopened export must contain all ten scans');
-  console.log('PASS: completed import exported 10 pages with 10 scans.');
+  const complete = await readDownload(10, 10);
+  await checkOrder(complete);
+  console.log('PASS: completed batch reopened with all 10 ordered scans.');
 
-  // Only this exact failure is tracked. Other counts or errors break CI.
-  if (early.pages === 2 && early.images === 1 && process.env.STRICT_BATCH !== '1') {
-    console.warn('::warning title=Known batch-export failure::XFAIL: early export kept only 1 of 10 images plus 1 blank. Wait for processing to finish and reopen export.');
-    return;
+  // Stop the last read from a native-size build. Start a second A4 build, then
+  // finish the superseded read last. Its result must never overwrite the A4 PDF.
+  const lastBlob = [...saved.values()].at(-1).processedBlob;
+  const originalRead = lastBlob.arrayBuffer.bind(lastBlob);
+  let unblock;
+  const suspended = new Promise(resolve => { unblock = resolve; });
+  let started = false;
+  lastBlob.arrayBuffer = async () => {
+    const data = await originalRead();
+    delete lastBlob.arrayBuffer;
+    started = true;
+    await suspended;
+    return data;
+  };
+  el('btn-mode-native').click();
+  assertBlocked();
+  await until(() => started, 'suspended PDF read');
+  el('btn-mode-a4').click();
+  await until(() => !el('btn-download-pdf').disabled, 'replacement A4 PDF');
+  unblock();
+  await delay(0);
+  const a4 = await readDownload(10, 10);
+  assert.equal(a4.match(/\/MediaBox \[0 0 595\.28 841\.89\]/g)?.length, 10);
+  console.log('PASS: a slow, superseded layout build cannot replace a newer PDF.');
+
+  el('btn-qual-std').click();
+  assertBlocked();
+  const compact = await readDownload(10, 10);
+  assert.ok(compact !== a4, 'Light mode reused the original PDF');
+  el('btn-qual-high').click();
+  assertBlocked();
+  await checkOrder(await readDownload(10, 10));
+  console.log('PASS: light mode recompressed the copy, and high mode restored original JPEGs.');
+
+  // Simulate one more image arriving while the export screen is already open.
+  input.files = [input.files[0]];
+  input.dispatchEvent(new Event('change'));
+  assertBlocked();
+  await checkOrder(await readDownload(12, 11));
+  assert.match(el('even-page-hint').textContent, /11.*12/);
+  el('chk-pad-even').checked = false;
+  el('chk-pad-even').dispatchEvent(new Event('change'));
+  assertBlocked();
+  await readDownload(11, 11);
+  console.log('PASS: a late page invalidated the PDF and the duplex setting rebuilt it.');
+
+  // A second tap while sharing must not double-send. If the old share fails
+  // after a change, downloading either version as a fallback would be wrong.
+  let failShare;
+  let calls = 0;
+  navigator.canShare = () => true;
+  navigator.share = ({ files }) => {
+    calls++;
+    assert.equal(files[0].type, 'application/pdf');
+    return new Promise((_, reject) => { failShare = reject; });
+  };
+  const before = downloads;
+  el('btn-mode-native').click();
+  await until(() => !el('btn-share-ios').disabled, 'native size PDF');
+  el('btn-share-ios').click();
+  assertBlocked();
+  assert.equal(calls, 1);
+  el('btn-mode-a4').click();
+  failShare(new Error('Simulated share failure'));
+  await until(() => !el('btn-share-ios').disabled, 'share failure recovery');
+  assert.equal(downloads, before, 'Obsolete share triggered a stale download');
+  console.log('PASS: no duplicate share and no stale fallback download.');
+
+  // An unreadable import must not silently present a successful partial file.
+  const oldDecode = globalThis.createImageBitmap;
+  const bad = new Blob(['bad'], { type: 'image/jpeg' });
+  const expectedError = new Error('Simulated unreadable scan');
+  const logError = console.error;
+  try {
+    console.error = (...args) => {
+      if (!args.includes(expectedError)) logError(...args);
+    };
+    globalThis.createImageBitmap = async blob => {
+      if (blob === bad) throw expectedError;
+      return oldDecode(blob);
+    };
+    input.files = [bad];
+    input.dispatchEvent(new Event('change'));
+    assertBlocked();
+    await until(() => !el('btn-accept-pages').classList.contains('hidden'), 'partial export warning');
+    assertBlocked();
+  } finally {
+    console.error = logError;
+    globalThis.createImageBitmap = oldDecode;
   }
-  assert.deepEqual(early, expected, 'Early export lost scanned pages');
-  console.log('PASS: early export retained all ten scans.');
+  el('btn-accept-pages').click();
+  await checkOrder(await readDownload(11, 11));
+  console.log('PASS: failed import required acknowledgement and kept all completed scans.');
 }
 
 async function run() {

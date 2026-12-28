@@ -37,6 +37,10 @@ const FILTER_LABELS = {
   original: '原圖直出',
 };
 
+// Preserve the best available scan. Only the exported copy is compressed.
+const SCAN_EDGE = 2200;
+const SCAN_JPEG_QUALITY = 0.88;
+
 const state = {
   settings: loadSettings(),
   naming: new NamingManager(),
@@ -51,16 +55,18 @@ const state = {
   lastFingerprint: null,
   detectTimer: null,
   queuePending: 0,
+  queueErrors: 0,
   queueChain: Promise.resolve(),
   thumbUrls: [],
   latestThumbUrl: null,
   latestThumbId: null,
   editor: null,
   readyPdfBytes: null,
-  readyPdfSizeLabel: '',
-  readyPageCount: 0,
-  readyPaddedCount: 0,
   exportBuildToken: 0,
+  exportBuildTimer: null,
+  sharing: false,
+  lastDownloadToken: null,
+  lastDownloadTime: 0,
 };
 
 state.stabilizer.setBookMode(state.settings.isBookMode);
@@ -146,6 +152,7 @@ const els = {
   btnQualHigh: $('btn-qual-high'),
   btnQualStd: $('btn-qual-std'),
   pdfReadyBox: $('pdf-ready-box'),
+  btnAcceptPages: $('btn-accept-pages'),
   btnShareIos: $('btn-share-ios'),
   btnDownloadPdf: $('btn-download-pdf'),
 
@@ -296,8 +303,7 @@ async function captureVisibleVideoBlob(quality = 0.92) {
   if (!crop) return null;
   const canvas = document.createElement('canvas');
   try {
-    const maxEdge = state.settings.qualityMode === 'high' ? 2200 : 1600;
-    const scale = Math.min(1, maxEdge / Math.max(crop.sw, crop.sh));
+    const scale = Math.min(1, SCAN_EDGE / Math.max(crop.sw, crop.sh));
     canvas.width = Math.max(64, Math.round(crop.sw * scale));
     canvas.height = Math.max(64, Math.round(crop.sh * scale));
     const ctx = canvas.getContext('2d');
@@ -330,21 +336,18 @@ async function renderProcessedPageFromImageData(sourceImg, opts) {
     filter = 'natural-color',
     strength = 55,
     exposure = 0,
-    qualityMode = 'high',
   } = opts;
 
-  const maxLong = qualityMode === 'high' ? 2200 : 1600;
-  const jpegQ = qualityMode === 'high' ? 0.88 : 0.78;
 
-  let warped = warpPerspectiveToImageData(sourceImg, quad, maxLong);
+  let warped = warpPerspectiveToImageData(sourceImg, quad, SCAN_EDGE);
   if (rotation) {
     warped = rotateImageData90(warped, rotation);
   }
   const enhanced = enhanceImageData(warped, { filter, strength, exposure });
   const { blob: processedBlob, width, height } = await imageDataToJpegBlob(
     enhanced,
-    jpegQ,
-    maxLong
+    SCAN_JPEG_QUALITY,
+    SCAN_EDGE
   );
   const { blob: thumbBlob } = await imageDataToJpegBlob(enhanced, 0.76, 480);
   return { processedBlob, thumbBlob, width, height, enhancedImageData: enhanced };
@@ -361,6 +364,7 @@ function enqueueJob(fn) {
   state.queueChain = state.queueChain
     .then(fn)
     .catch((err) => {
+      state.queueErrors++;
       console.error('Queue error:', err);
       showToast('處理圖片時發生錯誤');
     })
@@ -372,6 +376,8 @@ function enqueueJob(fn) {
 }
 
 function updateQueueHud() {
+  // The queue can grow after entering Export (for example from a pending camera shot).
+  if (state.activeView === 'export') schedulePdfBuild();
   if (state.queuePending > 0) {
     els.queuePill.textContent = `處理中 ${state.queuePending}`;
     els.queuePill.classList.remove('hidden');
@@ -411,8 +417,7 @@ function updateQueueHud() {
 }
 
 async function processCapturedSourceBlob(sourceBlob, explicitQuad = null, extraOpts = {}) {
-  const maxSrcEdge = state.settings.qualityMode === 'high' ? 2200 : 1700;
-  const sourceImg = await blobToImageData(sourceBlob, maxSrcEdge);
+  const sourceImg = await blobToImageData(sourceBlob, SCAN_EDGE);
 
   const isBookMode = extraOpts.isBookMode ?? state.settings.isBookMode;
   const bookDirection = extraOpts.bookDirection ?? state.settings.bookDirection;
@@ -433,12 +438,12 @@ async function processCapturedSourceBlob(sourceBlob, explicitQuad = null, extraO
   // Normalize & re-compress sourceBlob if huge (e.g. 48MP iPhone photo) to keep IDB fast
   let storedSourceBlob = sourceBlob;
   if (sourceBlob.size > 3_500_000) {
-    const compacted = await imageDataToJpegBlob(sourceImg, 0.9, maxSrcEdge);
+    const compacted = await imageDataToJpegBlob(sourceImg, 0.9, SCAN_EDGE);
     storedSourceBlob = compacted.blob;
   }
 
   if (isBookMode) {
-    const warpedSpread = warpPerspectiveToImageData(sourceImg, quad, maxSrcEdge);
+    const warpedSpread = warpPerspectiveToImageData(sourceImg, quad, SCAN_EDGE);
     const gutter = detectBookGutter(warpedSpread);
     const halves = splitBookImageData(warpedSpread, {
       gutterRatio: gutter,
@@ -450,14 +455,13 @@ async function processCapturedSourceBlob(sourceBlob, explicitQuad = null, extraO
     let baseOrder = nextPageOrder();
     for (const halfImg of halves) {
       const enhanced = enhanceImageData(halfImg, { filter, strength, exposure });
-      const jpegQ = state.settings.qualityMode === 'high' ? 0.88 : 0.78;
       const { blob: processedBlob, width, height } = await imageDataToJpegBlob(
         enhanced,
-        jpegQ,
-        maxSrcEdge
+        SCAN_JPEG_QUALITY,
+        SCAN_EDGE
       );
       const { blob: thumbBlob } = await imageDataToJpegBlob(enhanced, 0.76, 480);
-      const { blob: splitSourceBlob } = await imageDataToJpegBlob(halfImg, 0.9, maxSrcEdge);
+      const { blob: splitSourceBlob } = await imageDataToJpegBlob(halfImg, 0.9, SCAN_EDGE);
 
       newPages.push({
         id: uid(),
@@ -492,7 +496,6 @@ async function processCapturedSourceBlob(sourceBlob, explicitQuad = null, extraO
       filter,
       strength,
       exposure,
-      qualityMode: state.settings.qualityMode,
     });
 
     const page = {
@@ -524,6 +527,7 @@ async function processCapturedSourceBlob(sourceBlob, explicitQuad = null, extraO
 // =========================================================================
 
 function switchView(name) {
+  if (state.activeView === 'export' && name !== 'export') invalidatePdf();
   state.activeView = name;
   els.viewScan.classList.toggle('hidden', name !== 'scan');
   els.viewReview.classList.toggle('hidden', name !== 'review');
@@ -546,7 +550,6 @@ function switchView(name) {
 
   if (name === 'export') {
     renderExportView();
-    schedulePdfBuild();
   }
 }
 
@@ -657,6 +660,7 @@ async function triggerLiveCapture({ isAuto = false } = {}) {
     );
   } finally {
     state.isCapturingShot = false;
+    if (state.activeView === 'export') schedulePdfBuild();
   }
 }
 
@@ -1323,6 +1327,7 @@ async function movePage(idx, delta) {
   state.pages[idx] = state.pages[target];
   state.pages[target] = tmp;
   await normalizeAndPersistOrders();
+  updateQueueHud();
   renderReviewGrid();
 }
 
@@ -1369,6 +1374,7 @@ function bindReviewEvents() {
   els.btnClearAll.addEventListener('click', async () => {
     if (state.pages.length === 0) return;
     state.pages = [];
+    state.queueErrors = 0;
     await clearAllPages();
     updateQueueHud();
     renderReviewGrid();
@@ -1390,7 +1396,6 @@ function bindReviewEvents() {
           filter: f,
           strength: s,
           exposure: e,
-          qualityMode: state.settings.qualityMode,
         });
         p.filter = f;
         p.strength = s;
@@ -1421,7 +1426,6 @@ function bindReviewEvents() {
           filter: p.filter || state.settings.filter,
           strength: p.strength ?? state.settings.strength,
           exposure: p.exposure ?? state.settings.exposure,
-          qualityMode: state.settings.qualityMode,
         });
         p.quad = cloneQuad(q);
         p.processedBlob = rendered.processedBlob;
@@ -1704,9 +1708,7 @@ function bindEditorEvents() {
 
     els.btnEdExecSplit.disabled = true;
     try {
-      const maxLong = state.settings.qualityMode === 'high' ? 2200 : 1600;
-      const jpegQ = state.settings.qualityMode === 'high' ? 0.88 : 0.78;
-      let fullWarped = warpPerspectiveToImageData(ed.fullSrcImg, ed.quad, maxLong);
+      let fullWarped = warpPerspectiveToImageData(ed.fullSrcImg, ed.quad, SCAN_EDGE);
       if (ed.rotation) fullWarped = rotateImageData90(fullWarped, ed.rotation);
 
       const halves = splitBookImageData(fullWarped, {
@@ -1724,11 +1726,11 @@ function bindEditorEvents() {
         });
         const { blob: processedBlob, width, height } = await imageDataToJpegBlob(
           enhanced,
-          jpegQ,
-          maxLong
+          SCAN_JPEG_QUALITY,
+          SCAN_EDGE
         );
         const { blob: thumbBlob } = await imageDataToJpegBlob(enhanced, 0.76, 480);
-        const { blob: halfSrcBlob } = await imageDataToJpegBlob(halfImg, 0.9, maxLong);
+        const { blob: halfSrcBlob } = await imageDataToJpegBlob(halfImg, 0.9, SCAN_EDGE);
 
         created.push({
           id: uid(),
@@ -1805,7 +1807,6 @@ function bindEditorEvents() {
         filter: ed.filter,
         strength: ed.strength,
         exposure: ed.exposure,
-        qualityMode: state.settings.qualityMode,
       });
 
       page.quad = cloneQuad(ed.quad);
@@ -1819,6 +1820,7 @@ function bindEditorEvents() {
       page.height = rendered.height;
 
       await putPage(page);
+      updateQueueHud();
       state.editor = null;
       els.modalEditor.classList.add('hidden');
       renderReviewGrid();
@@ -1915,57 +1917,100 @@ function renderExportView() {
   els.btnQualHigh.classList.toggle('active', s.qualityMode === 'high');
   els.btnQualStd.classList.toggle('active', s.qualityMode === 'standard');
 
+  schedulePdfBuild();
+}
+
+function updateExportPageHint() {
   const n = state.pages.length;
-  const needPad = s.padToEven && n > 0 && n % 2 === 1;
+  const needPad = state.settings.padToEven && n > 0 && n % 2 === 1;
   els.evenPageHint.textContent = needPad
     ? `目前 ${n} 頁（單數）→ 將自動補 1 頁空白共 ${n + 1} 頁`
     : `目前 ${n} 頁（${n % 2 === 0 ? '雙面已齊偶數' : '單數頁不補白'}）`;
 }
 
-async function schedulePdfBuild() {
-  const token = ++state.exportBuildToken;
-  state.readyPdfBytes = null;
-  els.pdfReadyBox.textContent = '正在合成 PDF...';
+function syncExportButtons() {
+  const disabled = !state.readyPdfBytes || state.sharing || state.activeView !== 'export';
+  els.btnShareIos.disabled = disabled;
+  els.btnDownloadPdf.disabled = disabled;
+}
 
-  if (state.pages.length === 0) {
-    els.pdfReadyBox.textContent = '未有掃描頁面';
+function invalidatePdf() {
+  clearTimeout(state.exportBuildTimer);
+  state.exportBuildToken++;
+  state.readyPdfBytes = null;
+  els.btnAcceptPages.classList.add('hidden');
+  syncExportButtons();
+}
+
+function schedulePdfBuild(delayMs = 0) {
+  invalidatePdf();
+  if (state.activeView !== 'export') return;
+  if (state.queuePending || state.isCapturingShot) {
+    els.evenPageHint.textContent = '已處理 ' + state.pages.length + ' 頁，完成後再計算補白';
+    els.pdfReadyBox.textContent = '正在處理餘下圖片，完成後會自動合成 PDF。';
     return;
   }
 
+  updateExportPageHint();
+  if (!state.pages.length) {
+    els.pdfReadyBox.textContent = '未有掃描頁面';
+    return;
+  }
+  if (state.queueErrors) {
+    els.pdfReadyBox.textContent = '有 ' + state.queueErrors + ' 項處理失敗。請返回核對或重新匯入，再決定是否只匯出現有 ' + state.pages.length + ' 頁。';
+    els.btnAcceptPages.classList.remove('hidden');
+    return;
+  }
+  els.pdfReadyBox.textContent = '正在合成 PDF…';
+  const token = state.exportBuildToken;
+  // Coalesce successive jobs. A new queue item or a settings change invalidates
+  // both this timer and any asynchronous reads started by an older build.
+  state.exportBuildTimer = setTimeout(() => {
+    buildPdf(token).catch(err => {
+      if (token !== state.exportBuildToken) return;
+      console.error('PDF build failed:', err);
+      invalidatePdf();
+      els.pdfReadyBox.textContent = '未能合成 PDF。請返回核對頁面，再試一次。';
+    });
+  }, delayMs);
+}
+
+async function buildPdf(token) {
+  const { pageMode, padToEven, qualityMode } = state.settings;
+  const pages = state.pages.slice();
   const inputPages = [];
-  for (const p of state.pages) {
+  for (const p of pages) {
     if (p.isBlank) {
       inputPages.push({ isBlank: true, width: 595.28, height: 841.89 });
-    } else {
-      const buf = await p.processedBlob.arrayBuffer();
-      if (token !== state.exportBuildToken) return;
-      inputPages.push({
-        isBlank: false,
-        jpegBytes: new Uint8Array(buf),
-        width: p.width,
-        height: p.height,
-      });
+      continue;
     }
+    let { processedBlob: blob, width, height } = p;
+    if (qualityMode === 'standard') {
+      const pixels = await blobToImageData(blob, 1600);
+      if (token !== state.exportBuildToken) return;
+      const compact = await imageDataToJpegBlob(pixels, 0.78, 1600);
+      if (token !== state.exportBuildToken) return;
+      ({ blob, width, height } = compact);
+    }
+    const buf = await blob.arrayBuffer();
+    if (token !== state.exportBuildToken) return;
+    inputPages.push({ isBlank: false, jpegBytes: new Uint8Array(buf), width, height });
   }
 
   const res = buildPdfFromJpegPages(inputPages, {
-    pageMode: state.settings.pageMode,
-    padToEven: state.settings.padToEven,
+    pageMode,
+    padToEven,
     title: state.naming.buildBaseTitle(),
   });
-
   if (token !== state.exportBuildToken) return;
-
-  state.readyPdfBytes = res.pdfBytes;
-  state.readyPageCount = res.finalPageCount;
-  state.readyPaddedCount = res.paddedBlankCount;
-
   const mb = (res.pdfBytes.byteLength / (1024 * 1024)).toFixed(2);
   const kb = Math.round(res.pdfBytes.byteLength / 1024);
-  state.readyPdfSizeLabel = res.pdfBytes.byteLength >= 1024 * 1024 ? `${mb} MB` : `${kb} KB`;
-
+  const sizeLabel = res.pdfBytes.byteLength >= 1024 * 1024 ? mb + ' MB' : kb + ' KB';
   const padInfo = res.paddedBlankCount > 0 ? '（含補 1 空白頁）' : '';
-  els.pdfReadyBox.innerHTML = `<span class="ready-dot"></span><span>PDF 已就緒 · 共 ${res.finalPageCount} 頁${padInfo} · ${state.readyPdfSizeLabel}</span>`;
+  els.pdfReadyBox.innerHTML = '<span class="ready-dot"></span><span>PDF 已就緒 · 共 ' +
+    res.finalPageCount + ' 頁' + padInfo + ' · ' + sizeLabel + '</span>';
+  state.readyPdfBytes = res.pdfBytes;
+  syncExportButtons();
 }
 
 function triggerDownloadPdf(filename, bytes) {
@@ -2006,85 +2051,83 @@ function bindExportEvents() {
   els.inputCustomTitle.addEventListener('input', () => {
     state.naming.setCustomTitle(els.inputCustomTitle.value);
     updateFilenamePreviewUI();
+    schedulePdfBuild(200);
   });
 
   els.chkIncludeDate.addEventListener('change', () => {
     state.naming.setIncludeDate(els.chkIncludeDate.checked);
     updateFilenamePreviewUI();
+    schedulePdfBuild(200);
   });
 
   els.chkPadEven.addEventListener('change', () => {
     state.settings.padToEven = els.chkPadEven.checked;
     saveSettings(state.settings);
     renderExportView();
-    schedulePdfBuild();
   });
 
   els.btnModeA4.addEventListener('click', () => {
     state.settings.pageMode = 'a4-fit';
     saveSettings(state.settings);
     renderExportView();
-    schedulePdfBuild();
   });
 
   els.btnModeNative.addEventListener('click', () => {
     state.settings.pageMode = 'native';
     saveSettings(state.settings);
     renderExportView();
+  });
+
+  function setQuality(mode) {
+    if (state.settings.qualityMode === mode) return;
+    state.settings.qualityMode = mode;
+    saveSettings(state.settings);
+    renderExportView();
+  }
+  els.btnQualHigh.addEventListener('click', () => setQuality('high'));
+  els.btnQualStd.addEventListener('click', () => setQuality('standard'));
+
+  els.btnAcceptPages.addEventListener('click', () => {
+    if (state.queuePending || state.isCapturingShot) return;
+    state.queueErrors = 0;
     schedulePdfBuild();
   });
 
-  els.btnQualHigh.addEventListener('click', () => {
-    state.settings.qualityMode = 'high';
-    saveSettings(state.settings);
-    renderExportView();
-    showToast('後續掃描及匯出將使用高清畫質');
-  });
+  els.btnShareIos.addEventListener('click', () => exportPdf(true));
+  els.btnDownloadPdf.addEventListener('click', () => exportPdf(false));
+}
 
-  els.btnQualStd.addEventListener('click', () => {
-    state.settings.qualityMode = 'standard';
-    saveSettings(state.settings);
-    renderExportView();
-    showToast('已切換為輕量省空間畫質');
-  });
+async function exportPdf(share) {
+  const bytes = state.readyPdfBytes;
+  const token = state.exportBuildToken;
+  if (!bytes || state.sharing || state.activeView !== 'export') return;
+  if (state.lastDownloadToken === token && performance.now() - state.lastDownloadTime < 650) return;
 
-  // CRITICAL: Synchronously invoke navigator.share({ files }) with pre-built File!
-  els.btnShareIos.addEventListener('click', () => {
-    if (!state.readyPdfBytes) {
-      showToast('PDF 仲合成緊，請等半秒再試');
-      return;
+  const filename = state.naming.buildFilename();
+  if (share && navigator.share && navigator.canShare) {
+    state.sharing = true;
+    syncExportButtons();
+    try {
+      const pdfFile = new File([bytes], filename, { type: 'application/pdf' });
+      if (navigator.canShare({ files: [pdfFile] })) {
+        // Keep the native iOS share sheet inside the original user gesture.
+        await navigator.share({ files: [pdfFile], title: filename });
+        showToast('已傳送至系統存檔選單');
+        return;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+    } finally {
+      state.sharing = false;
+      syncExportButtons();
     }
-    const filename = state.naming.buildFilename();
-    const pdfFile = new File([state.readyPdfBytes], filename, { type: 'application/pdf' });
-
-    if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
-      navigator
-        .share({
-          files: [pdfFile],
-          title: filename,
-        })
-        .then(() => showToast('已傳送至系統存檔選單'))
-        .catch((err) => {
-          if (err && err.name !== 'AbortError') {
-            triggerDownloadPdf(filename, state.readyPdfBytes);
-            showToast('系統分享唔支援此檔，已改為直接下載');
-          }
-        });
-    } else {
-      triggerDownloadPdf(filename, state.readyPdfBytes);
-      showToast('目前瀏覽器唔支援檔案分享選單，已直接下載 PDF');
-    }
-  });
-
-  els.btnDownloadPdf.addEventListener('click', () => {
-    if (!state.readyPdfBytes) {
-      showToast('PDF 仲合成緊，請等半秒再試');
-      return;
-    }
-    const filename = state.naming.buildFilename();
-    triggerDownloadPdf(filename, state.readyPdfBytes);
-    showToast(`已下載 ${filename}`);
-  });
+  }
+  // A failed share must never download a replaced or stale document.
+  if (state.exportBuildToken !== token) return;
+  state.lastDownloadToken = token;
+  state.lastDownloadTime = performance.now();
+  triggerDownloadPdf(filename, bytes);
+  showToast(share ? '系統分享未能使用，已改為直接下載 PDF' : '已下載 ' + filename);
 }
 
 // =========================================================================
